@@ -18,46 +18,64 @@ from pathlib import Path
 from . import lean, paths, registry, spawn
 
 GLOBAL_EXTENSIONS = Path.home() / ".pi" / "agent" / "extensions"
-CONFLICTING_EXTENSION_NAMES = ("ordo-profile.ts", "ordo-question.ts", "ordo-web-search.ts")
-EXTENSION_TARGET_NAMES = ("profile.ts", "question.ts", "web-search.ts")
 
 
-def _global_extension_conflicts(root: Path) -> list[Path]:
-    """Entries under the global extensions dir that shadow what spawn loads.
+def _shipped_links(root: Path) -> dict[Path, Path]:
+    """Expected discovery link under root -> the shipped extension it supplies."""
+    return {root / f"ordo-{ext.name}": ext for ext in paths.shipped_extensions()}
 
-    A missing or unreadable root has no conflicts. A live symlink whose
-    target is this skill's profile.ts (or the one reached through the
-    global ~/.agents symlink) is allowed. Any other entry conflicts by
-    name, when it resolves into an ordo-orchestration extensions dir, or
-    when its target is a profile/question/web-search extension in any
-    extensions dir.
+
+def _extension_link_ok(link: Path, shipped: Path) -> bool:
+    """A symlink to `shipped` under an allowed skill dir, with a readable target."""
+    if not link.is_symlink():
+        return False
+    try:
+        resolved = link.resolve()
+    except OSError:
+        return False
+    if not resolved.is_file():
+        return False
+    allowed = (paths.SKILL.resolve(),
+               Path.home() / ".agents" / "skills" / "ordo-orchestration")
+    return any(resolved == (base / "extensions" / shipped.name).resolve() for base in allowed)
+
+
+def _extension_rule(root: Path) -> tuple[list[Path], list[Path]]:
+    """(conflicting entries, missing expected links) under a plain-pi discovery dir.
+
+    One rule: every shipped `extensions/<name>.ts` is supplied by a correct
+    `ordo-<name>.ts` symlink. An entry that is not such a link conflicts when
+    its name is `ordo-*`, it resolves into an ordo-orchestration extensions
+    dir, or it shadows a shipped extension in any extensions dir.
     """
+    expected = _shipped_links(root)
+    correct = {link for link, shipped in expected.items() if _extension_link_ok(link, shipped)}
+    missing = sorted(link for link in expected if link not in correct)
     try:
         entries = sorted(root.iterdir())
     except OSError:
-        return []
-    canonical = {
-        (paths.SKILL / "extensions" / "profile.ts").resolve(),
-        (Path.home() / ".agents" / "skills" / "ordo-orchestration" / "extensions" / "profile.ts").resolve(),
-    }
+        return [], missing
+    shipped_names = {shipped.name for shipped in expected.values()}
     conflicts: list[Path] = []
     for entry in entries:
+        if entry in correct:
+            continue
         try:
             resolved = entry.resolve()
         except OSError:
             resolved = entry
-        if entry.is_symlink() and resolved.is_file() and resolved in canonical:
-            continue
-        resolved_ok = any(
-            part.name == "extensions" and part.parent.name == "ordo-orchestration"
-            for part in (resolved, *resolved.parents)
-        )
-        shadow = resolved.name in EXTENSION_TARGET_NAMES and any(
-            part.name == "extensions" for part in resolved.parents
-        )
-        if entry.name in CONFLICTING_EXTENSION_NAMES or resolved_ok or shadow:
+        if (entry.name.startswith("ordo-")
+                or any(part.name == "extensions" and part.parent.name == "ordo-orchestration"
+                       for part in (resolved, *resolved.parents))
+                or (resolved.name in shipped_names
+                    and any(part.name == "extensions" for part in resolved.parents))):
             conflicts.append(entry)
-    return conflicts
+    return conflicts, missing
+
+
+def _global_extension_conflicts(root: Path) -> list[Path]:
+    """Entries under the global extensions dir that shadow what spawn loads."""
+    return _extension_rule(root)[0]
 
 
 def dead_letter_count(pane: str | None = None) -> int:
@@ -389,44 +407,47 @@ def cmd_doctor(_args) -> int:
                 _fm_ok = False
     check(_fm_ok, "SKILL.md frontmatter has name and description with YAML-safe values")
 
-    _global_conflicts = _global_extension_conflicts(GLOBAL_EXTENSIONS)
-    if _global_conflicts:
+    _extension_conflicts, _extension_missing = _extension_rule(GLOBAL_EXTENSIONS)
+    if _extension_conflicts:
         check(False, "conflicting global ordo extension(s): "
-              + ", ".join(str(path) for path in _global_conflicts)
-              + " (remove them; only a symlink resolving to the installed or this skill's extensions/profile.ts is allowed)")
+              + ", ".join(str(path) for path in _extension_conflicts)
+              + " (remove them; only a symlink resolving to the installed or this skill's extension is allowed)")
     else:
         check(True, f"no conflicting global ordo extension under {GLOBAL_EXTENSIONS}")
 
-    check((paths.SKILL / "extensions" / "profile.ts").is_file(), f"profile extension readable ({paths.SKILL / 'extensions' / 'profile.ts'})")
-    check((paths.SKILL / "extensions" / "question.ts").is_file(), f"question extension readable ({paths.SKILL / 'extensions' / 'question.ts'})")
-    check((paths.SKILL / "extensions" / "web-search.ts").is_file(), f"web-search extension readable ({paths.SKILL / 'extensions' / 'web-search.ts'})")
+    _shipped = paths.shipped_extensions()
+    _ext_dir = paths.SKILL / "extensions"
+    check(_ext_dir.is_dir() and bool(_shipped), f"extensions dir has shipped extensions ({len(_shipped)} under {_ext_dir})")
+    if _extension_missing:
+        check(False, "plain-pi discovery dir missing shipped extension(s): "
+              + ", ".join(str(path) for path in _extension_missing)
+              + " (run: python3 scripts/orq.py extensions --link)")
+    else:
+        check(True, f"plain-pi discovery dir supplies every shipped extension ({len(_shipped)}/{len(_shipped)} under {GLOBAL_EXTENSIONS})")
 
-    models: dict[str, str] = {}
+    for _ext in _shipped:
+        check(_ext.is_file(), f"{_ext.name} extension readable ({_ext})")
+
+    model_lists: dict[str, list[str]] = {}
     for role in DOCTOR_ROLES:
         check((paths.AGENTS / f"{role}.md").exists(), f"agent profile {role}.md readable ({paths.AGENTS / f'{role}.md'})")
         try:
-            model = spawn.role_model(role)
-            spawn.parse_model(model)
-            models[role] = model
-            print(f"model {role}: {model}")
+            entries = spawn.role_models(role)
+            for entry in entries:
+                spawn.parse_model(entry)
+            model_lists[role] = entries
+            print(f"model {role}: {', '.join(entries)}")
         except paths.OrqError as error:
-            check(False, f"{role}.md model line ({error})")
+            check(False, f"{role}.md models line ({error})")
     bases = set()
-    for model in models.values():
-        try:
-            bases.add(spawn.parse_model(model)[0])
-        except paths.OrqError:
-            bases.add(model)
-    warn(len(bases) <= 1, "all role models identical" if len(bases) <= 1 else "role models differ: " + ", ".join(f"{r}={models[r]}" for r in DOCTOR_ROLES if r in models))
+    for entries in model_lists.values():
+        for entry in entries:
+            bases.add(spawn.parse_model(entry)[0])
+    warn(len(bases) <= 1, "all role models identical" if len(bases) <= 1 else "role models differ: " + ", ".join(f"{r}={', '.join(model_lists[r])}" for r in DOCTOR_ROLES if r in model_lists))
     if pi and bases:
+        known = spawn.pi_model_refs()
         for base in sorted(bases):
-            try:
-                proc = paths.run(["pi", "--list-models", base.partition("/")[2] or base], timeout=30)
-                found = any(len(parts) >= 2 and f"{parts[0]}/{parts[1]}" == base
-                            for parts in (line.split() for line in (proc.stdout or "").splitlines()))
-                check(proc.returncode == 0 and found, f"pi --list-models has {base}")
-            except Exception as error:
-                check(False, f"pi --list-models has {base} ({error})")
+            check(base in known, f"pi --list-models has {base}")
     try:
         proc = paths.run(["herdr", "integration", "status"], timeout=30)
         row = next((line.strip() for line in (proc.stdout or "").splitlines() if line.strip().startswith("pi:")), "")
@@ -500,3 +521,45 @@ def cmd_doctor(_args) -> int:
     failures = [label for ok, label in checks if not ok]
     print(f"\n{len(checks) - len(failures)}/{len(checks)} ok, {len(warnings)} warning(s)")
     return 1 if failures else 0
+
+
+def cmd_extensions(args) -> int:
+    """List, or with --link repair, the plain-pi discovery links for shipped extensions."""
+    link = bool(getattr(args, "link", False))
+    root = GLOBAL_EXTENSIONS
+    expected = _shipped_links(root)
+    refused: list[Path] = []
+    if link:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            print(f"FAIL {root} ({error})")
+            return 1
+        for path, shipped in sorted(expected.items()):
+            target = shipped.resolve()
+            if path.is_symlink():
+                if path.resolve() == target:
+                    continue
+                path.unlink()
+            elif path.exists():
+                refused.append(path)
+                continue
+            path.symlink_to(target)
+        for entry in sorted(root.glob("ordo-*.ts")):
+            if entry not in expected and entry.is_symlink():
+                entry.unlink()
+    conflicts, missing = _extension_rule(root)
+    for path in sorted(expected):
+        if path in missing:
+            print(f"MISS {path} (run: python3 scripts/orq.py extensions --link)")
+        else:
+            print(f"OK   {path} -> {path.resolve()}")
+    for entry in conflicts:
+        try:
+            target = entry.resolve()
+        except OSError:
+            target = entry
+        print(f"CONFLICT {entry} -> {target}")
+    for path in refused:
+        print(f"REFUSED {path} (not a symlink; left untouched)")
+    return 0 if not conflicts and not missing else 1

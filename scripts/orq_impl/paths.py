@@ -20,14 +20,22 @@ from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[2]
 AGENTS = SKILL / "agents"
+
+
+def shipped_extensions() -> list[Path]:
+    """Every shipped extension, sorted: the one list spawn, doctor and the link command iterate."""
+    return sorted((SKILL / "extensions").glob("*.ts"))
+
+
 ENTRY = Path(__file__).resolve().parents[1] / "orq.py"  # resolved shim path
 # Pi copy isolation: state root is ORDO_PI_TMP when set (exact root, never
-# the live ORQ_TMP), else a per-tree directory under BASE/trees/<tree>. The
-# tree key is the herdr workspace (falling back to the pane id prefix, then
-# 'unscoped'), so every Angel tree owns its own tasks.json, briefs, out,
-# sessions, watcher files and locks without any manual configuration. An
-# explicit ORDO_PI_TMP still means one exact root (hermetic tests/overrides).
-# An explicit absolute value resolving to (or inside) the live Angel state
+# the live ORQ_TMP), else a per-tree directory under BASE/trees/<tree>. BASE
+# defaults to persistent ~/.local/state/ordo. The tree key is the herdr
+# workspace (falling back to the pane id prefix, then 'unscoped'), so every
+# Angel tree owns its own tasks.json, briefs, out, sessions, watcher files
+# and locks without any manual configuration. An explicit ORDO_PI_TMP still
+# means one exact root (hermetic tests/overrides). An explicit absolute value
+# resolving to (or inside) the live Angel state dir or the default ordo state
 # dir, or a relative value, is refused at import instead of writing there.
 def _tree_key(env=None) -> str:
     env = os.environ if env is None else env
@@ -46,16 +54,17 @@ if _RAW_TMP:
     BASE = TMP
     LEGACY = TMP
 else:
-    BASE = Path("/tmp/opencode/ordopi-state")
+    BASE = Path.home() / ".local/state/ordo"
     TMP = BASE / "trees" / _tree_key()
     LEGACY = BASE
 if _RAW_TMP and not TMP.is_absolute():
     raise SystemExit(
         "orq: refusing ORDO_PI_TMP relative path (must be absolute); "
         "unset ORDO_PI_TMP or point it at an isolated temp root")
-if _RAW_TMP and TMP.resolve().is_relative_to((Path.home() / ".local/state/angel").resolve()):
+if _RAW_TMP and any(TMP.resolve().is_relative_to((Path.home() / d).resolve())
+                     for d in (".local/state/angel", ".local/state/ordo")):
     raise SystemExit(
-        "orq: refusing ORDO_PI_TMP pointing at the live Angel state dir; "
+        "orq: refusing ORDO_PI_TMP pointing at the persistent ordo/Angel state dir; "
         "unset ORDO_PI_TMP or point it at an isolated temp root")
 LOG = TMP / "herdr-watch.log"
 OUT = TMP / "out"

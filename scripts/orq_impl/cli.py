@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     brief.add_argument("role", choices=paths.ROLES)
     brief.add_argument("slug")
     brief.add_argument("--strict", action="store_true", help="refuse planner/worker brief with 0 file:line refs")
+    brief.add_argument("--no-check", metavar="REASON", default=None, help="worker brief without Verifiable check needs a non-empty reason")
     brief.set_defaults(func=brief_dispatch.cmd_brief)
 
     dispatch = sub.add_parser("dispatch", help="prompt a live agent, and prove it started")
@@ -104,6 +105,10 @@ def main(argv: list[str] | None = None) -> int:
 
     doctor = sub.add_parser("doctor", help="check the wiring this skill depends on")
     doctor.set_defaults(func=status_doctor.cmd_doctor)
+
+    extensions_p = sub.add_parser("extensions", help="list shipped extensions and their plain-pi discovery links")
+    extensions_p.add_argument("--link", action="store_true", help="create/replace discovery symlinks, remove stale ordo-* ones")
+    extensions_p.set_defaults(func=status_doctor.cmd_extensions)
 
     migrate_p = sub.add_parser("migrate-state", help="split a flat shared state root into per-tree directories")
     migrate_p.set_defaults(func=cmd_migrate_state)

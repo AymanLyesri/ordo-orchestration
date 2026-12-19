@@ -18,6 +18,13 @@ from . import paths, registry, spawn
 # text carries only the dynamic report path/header/log rule below; keeping
 # that profile text there is the ordoprofile dependency.
 REFS_RE = re.compile(r"[A-Za-z0-9_./-]+\.(?:rs|ts|tsx|js|md|json|sh|py):[0-9]+")
+VERIFY_CHECK_RE = re.compile(
+    r"(?ms)^#{1,6}[ \t]+Verifiable check[ \t]*\r?\n"
+    r"(?:(?!^#{1,6}[ \t]).)*?"
+    r"^[ \t]*```[^\n]*\r?\n"
+    r"(?:(?!^[ \t]*```).)+?"
+    r"^[ \t]*```[ \t]*\r?$"
+)
 def report_convention(report: Path) -> str:
     progress = report.with_name(report.stem + ".progress.md")
     return (
@@ -60,8 +67,16 @@ def cmd_brief(args) -> int:
     if not body.strip():
         print("refusing: empty brief body on stdin; nothing written")
         return 2
+    no_check = getattr(args, "no_check", None)
+    if no_check is not None and not no_check.strip():
+        print("refusing: --no-check requires a non-empty reason; nothing written")
+        return 2
     if getattr(args, "strict", False) and role in ("planner", "worker") and not REFS_RE.findall(body):
         print(f"refusing: strict brief for {role} has 0 file:line refs; rescout first; nothing written or rotated")
+        return 2
+    if role == "worker" and no_check is None and not VERIFY_CHECK_RE.search(body):
+        print('refusing: worker brief has no "Verifiable check" heading with a fenced code block; '
+              'add one or pass --no-check "<reason>"; nothing written or rotated')
         return 2
     brief = paths.BRIEFS / f"{name}.md"
     report = paths.OUT / f"{name}.md"

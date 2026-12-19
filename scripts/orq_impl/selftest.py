@@ -103,8 +103,18 @@ def _git_repo(repo, tracked):
 
 
 def _doctor_stubs(role="worker"):
-    """The doctor stubs shared by secs 29/36/37 (caller_role returns role)."""
+    """The doctor stubs shared by secs 29/36/37 (caller_role returns role).
+
+    GLOBAL_EXTENSIONS is a hermetic discovery dir rebuilt from the current
+    shipped glob: call this again after patching paths.SKILL.
+    """
+    ext_root = paths.TMP / "selftest-doctor-extensions"
+    shutil.rmtree(ext_root, ignore_errors=True)
+    ext_root.mkdir(parents=True, exist_ok=True)
+    for ext in paths.shipped_extensions():
+        (ext_root / f"ordo-{ext.name}").symlink_to(ext.resolve())
     return _set([
+        (status_doctor, "GLOBAL_EXTENSIONS", ext_root),
         (paths, "caller_role", lambda: role), (paths, "self_pane", lambda: "w9:pSelf"),
         (paths, "self_ws", lambda: ""), (paths, "read_pid", lambda pane: None),
         (paths, "watcher_dead", lambda pane: None), (paths, "pid_alive", lambda pid: False),
@@ -1452,6 +1462,7 @@ def selftest() -> int:
         paths.run = fake_run
         paths.herdr_json = fake_herdr
         paths.require_pane = lambda: "w9:pOwn"
+        spawn.role_model = lambda role: "stub/role-model"  # isolate the ownership gate from the pi model preflight
         refused = None
         try:
             spawn.cmd_spawn(argparse.Namespace(role="worker", slug="otherfam", dry_run=False, no_scope=None))
@@ -1467,6 +1478,7 @@ def selftest() -> int:
             raise paths.OrqError("require_pane called")
 
         paths.require_pane = counting_require_pane
+        spawn.role_model = lambda role: "stub/role-model"
         rc, out_text = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(role="worker", slug="ordofix", dry_run=True, no_scope=None)))
         check("spawn gate-first: dry-run returns before require_pane (pane-less dry-run preserved)",
               rc == 0 and require_calls == [] and sid_calls == [1] and "--kind pi" in out_text and "--session-id stub-sid" in out_text,
@@ -2004,6 +2016,15 @@ def selftest() -> int:
         _set([(paths, "caller_role", lambda: None), (paths, "BRIEFS", bbriefs), (paths, "OUT", bout),
               (brief_dispatch, "meter", lambda body, role: metered.append(body))])
 
+        vsec = (
+            "\n## Verifiable check\n"
+            "```bash\n"
+            "python3 -c \"import sys; sys.exit(0)\"\n"
+            "# exit 0; stdout: ok\n"
+            "# red-before-fix: same command exits 1 before the fix\n"
+            "```\n"
+        )
+
         b_setup("  \n\t\n")
         rc_empty, out_text = _capout(lambda: cli.main(["brief", "worker", "ordofix"]))
         check("empty brief exit2 pre-write; rewrite rotates report only (empty case: no write, no rotate)",
@@ -2012,7 +2033,7 @@ def selftest() -> int:
               and metered == [] and list(bbriefs.glob("*.tmp")) == [],
               f"rc={rc_empty} metered={metered} out={out_text.strip()!r}")
 
-        caller_body = "CallerBodyMarker fact orq.py:123 `quoted` measured\n"
+        caller_body = "CallerBodyMarker fact orq.py:123 `quoted` measured\n" + vsec
         b_setup(caller_body)
         rc_ok, stdout_text = _capout(lambda: cli.main(["brief", "worker", "ordofix"]))
         brief_text = bbrief.read_text() if bbrief.exists() else ""
@@ -2073,7 +2094,7 @@ def selftest() -> int:
                   and _sreport.read_text() == "OLD REPORT\n" and not _sprev.exists()
                   and metered == [] and list(bbriefs.glob("*.tmp")) == [],
                   f"rc={_src} out={_sout.strip()!r} metered={metered}")
-        b_setup("facts a.py:1 b.py:2 c.py:3 measured\n")
+        b_setup("facts a.py:1 b.py:2 c.py:3 measured\n" + vsec)
         _rc_refs, _out_refs = _capout(lambda: cli.main(["brief", "worker", "ordofix", "--strict"]))
         check("strict brief with refs proceeds: brief overwritten, report rotated",
               _rc_refs == 0 and bbrief.read_text().startswith("facts a.py:1 b.py:2 c.py:3 measured\n")
@@ -2090,11 +2111,64 @@ def selftest() -> int:
             check(f"strict brief ({_xrole}) with 0 refs is exempt and written",
                   _xrc == 0 and _xbrief.read_text().startswith("no refs here\n"),
                   f"rc={_xrc} out={_xout.strip()!r}")
-        b_setup("no refs here\n")
+        b_setup("no refs here\n" + vsec)
         _nrc, _nout = _capout(lambda: cli.main(["brief", "worker", "ordofix"]))
         check("non-strict 0-refs worker brief still written",
               _nrc == 0 and bbrief.read_text().startswith("no refs here\n"),
               f"rc={_nrc}")
+
+        # worker Verifiable check gate: refuse pre-write, accept with section or --no-check.
+        b_setup("no check here\n")
+        rc_nocheck, out_nocheck = _capout(lambda: cli.main(["brief", "worker", "ordofix"]))
+        check("worker brief without Verifiable check refused exit2 pre-write; no rotate, no meter, no tmp",
+              rc_nocheck == 2 and "Verifiable check" in out_nocheck
+              and "nothing written or rotated" in out_nocheck
+              and bbrief.read_text() == "OLD BRIEF\n"
+              and breport.read_text() == "OLD REPORT\n" and not bprev.exists()
+              and metered == [] and list(bbriefs.glob("*.tmp")) == [],
+              f"rc={rc_nocheck} out={out_nocheck.strip()!r} metered={metered}")
+
+        ok_body = "facts a.py:1 measured\n" + vsec
+        b_setup(ok_body)
+        rc_check, out_check = _capout(lambda: cli.main(["brief", "worker", "ordofix"]))
+        vtext = bbrief.read_text() if bbrief.exists() else ""
+        check("worker brief with Verifiable check heading and fenced block accepted; written, report rotated, metered",
+              rc_check == 0 and vtext.startswith(ok_body)
+              and "## Verifiable check" in vtext
+              and bprev.read_text() == "OLD REPORT\n" and not breport.exists()
+              and metered == [ok_body],
+              f"rc={rc_check} out={out_check.strip()!r} metered={len(metered)}")
+
+        b_setup("no check here\n")
+        rc_skip, out_skip = _capout(lambda: cli.main(
+            ["brief", "worker", "ordofix", "--no-check", "docs-only slice: no runnable check"]))
+        check("worker brief without check accepted with non-empty --no-check reason",
+              rc_skip == 0 and bbrief.read_text().startswith("no check here\n")
+              and bprev.read_text() == "OLD REPORT\n" and not breport.exists()
+              and len(metered) == 1,
+              f"rc={rc_skip} out={out_skip.strip()!r} metered={len(metered)}")
+
+        b_setup("no check here\n")
+        rc_blank, out_blank = _capout(lambda: cli.main(["brief", "worker", "ordofix", "--no-check", ""]))
+        check("worker brief --no-check empty reason refused exit2 pre-write; no rotate, no meter",
+              rc_blank == 2 and "non-empty" in out_blank
+              and bbrief.read_text() == "OLD BRIEF\n" and breport.read_text() == "OLD REPORT\n"
+              and not bprev.exists() and metered == [] and list(bbriefs.glob("*.tmp")) == [],
+              f"rc={rc_blank} out={out_blank.strip()!r}")
+
+        for _nrole in ("planner", "reviewer", "scout", "researcher", "foreman"):
+            _nb = bbriefs / f"{_nrole}-ordofix.md"
+            _nr = bout / f"{_nrole}-ordofix.md"
+            _np = bout / f"{_nrole}-ordofix.prev.md"
+            _nb.write_text("OLD BRIEF\n")
+            _nr.write_text("OLD REPORT\n")
+            _np.unlink(missing_ok=True)
+            sys.stdin = io.StringIO("no refs here, no Verifiable check\n")
+            _nrc, _nout = _capout(lambda r=_nrole: cli.main(["brief", r, "ordofix"]))
+            check(f"non-worker brief ({_nrole}) 0 refs without check unchanged non-strict: written, report rotated",
+                  _nrc == 0 and _nb.read_text().startswith("no refs here, no Verifiable check\n")
+                  and _np.read_text() == "OLD REPORT\n" and not _nr.exists(),
+                  f"rc={_nrc} out={_nout.strip()!r}")
     finally:
         _uncap(brief_real)
         shutil.rmtree(bbriefs, ignore_errors=True)
@@ -2204,10 +2278,7 @@ def selftest() -> int:
               sstate.get("sid") == [1]
               and len(_start_cmds) == 1
               and _start_cmds[0][_start_cmds[0].index("--kind") + 1] == "pi"
-              and _start_cmds[0][_start_cmds[0].index("-e") + 1] == str(paths.SKILL / "extensions" / "profile.ts")
-              and _start_cmds[0].count("-e") == 3
-              and _start_cmds[0][_start_cmds[0].index("-e", _start_cmds[0].index("-e") + 1) + 1] == str(paths.SKILL / "extensions" / "question.ts")
-              and _start_cmds[0][_start_cmds[0].index("-e", _start_cmds[0].index("-e", _start_cmds[0].index("-e") + 1) + 1) + 1] == str(paths.SKILL / "extensions" / "web-search.ts")
+              and [_start_cmds[0][i + 1] for i, tok in enumerate(_start_cmds[0]) if tok == "-e"] == [str(p) for p in paths.shipped_extensions()]
               and _start_cmds[0][_start_cmds[0].index("--profile") + 1] == "worker"
               and _start_cmds[0][_start_cmds[0].index("--session-id") + 1] == "stub-sid"
               and "--model" not in _start_cmds[0] and "--thinking" not in _start_cmds[0]
@@ -2352,6 +2423,63 @@ def selftest() -> int:
           and _pi_bad == [],
           f"bad_accepted={_pi_bad}")
 
+    # M1: accept-list / shape (spawn parser)
+    _pm_dir = Path(tempfile.mkdtemp(prefix="orq-selftest-models-", dir=paths.TMP))
+    (_pm_dir / "worker.md").write_text("---\nmodels: prov/one:low, prov/two:max\n---\n")
+    (_pm_dir / "bad.md").write_text("---\nmodels: prov/one, prov/two:\n---\n")
+    (_pm_dir / "empty.md").write_text("---\nmodels:\n---\n")
+    _pm_saved = _set([(paths, "AGENTS", _pm_dir)])
+    try:
+        _pm_list_ok = spawn.role_models("worker") == ["prov/one:low", "prov/two:max"]
+        _pm_bad_refused = False
+        try:
+            for _pm_e in spawn.role_models("bad"):
+                spawn.parse_model(_pm_e)
+        except paths.OrqError:
+            _pm_bad_refused = True
+        _pm_empty_refused = False
+        try:
+            spawn.role_models("empty")
+        except paths.OrqError:
+            _pm_empty_refused = True
+        check("models list (new): ordered list accepted; empty/malformed entries refused",
+              _pm_list_ok and _pm_bad_refused and _pm_empty_refused,
+              f"list={_pm_list_ok} bad={_pm_bad_refused} empty={_pm_empty_refused}")
+    finally:
+        _uncap(_pm_saved)
+        shutil.rmtree(_pm_dir, ignore_errors=True)
+
+    # M2: spawn preflight fallback order and no-known-entry notice
+    _pm_rows = {"rows": ["opencode-go muse-ember-1.1-free 1.0M"]}
+
+    def _pm_run(cmd, timeout=60, cwd=None):
+        if cmd[:2] == ["pi", "--list-models"]:
+            return subprocess.CompletedProcess(cmd, 0, "provider model context\n" + "\n".join(_pm_rows["rows"]) + "\n", "")
+        raise AssertionError(f"unexpected run {cmd}")
+
+    _pm_run_saved = _set([(paths, "run", _pm_run)])
+    try:
+        _pm_second = spawn.role_model("worker")
+        _pm_rows["rows"] = ["opencode-go subq-savant-1.4-free 4.2M", "opencode-go muse-ember-1.1-free 1.0M"]
+        _pm_first = spawn.role_model("worker")
+        check("spawn preflight models (new): first pi-known list entry wins; earlier unknown skipped",
+              _pm_first == "opencode-go/subq-savant-1.4-free:max"
+              and _pm_second == "opencode-go/muse-ember-1.1-free:max",
+              f"first={_pm_first!r} second={_pm_second!r}")
+        _pm_rows["rows"] = ["opencode-go other-model 1M"]
+        _pm_all_err = None
+        try:
+            spawn.role_model("worker")
+        except paths.OrqError as error:
+            _pm_all_err = str(error)
+        check("spawn preflight models (new): none known -> OrqError names the full list",
+              _pm_all_err is not None
+              and "opencode-go/muse-ember-1.1-free:max" in _pm_all_err
+              and "opencode-go/subq-savant-1.4-free:max" in _pm_all_err,
+              f"err={_pm_all_err!r}")
+    finally:
+        _uncap(_pm_run_saved)
+
     _argv_w = spawn.pi_argv("worker", "worker-piunit", "w9:pPi", "prov/modx:high", "sid-piunit")
     _argv_f = spawn.pi_argv("foreman", "foreman-piunit", "w9:pPi", "prov/modx", "sid-piunit")
     _argv_n = spawn.pi_argv("worker", "worker-piunit", "w9:pPi", None, "sid-piunit")
@@ -2365,9 +2493,9 @@ def selftest() -> int:
           and _argv_val(_argv_w, "--session-id") == "sid-piunit"
           and _argv_val(_argv_w, "--session-dir") == str(paths.TMP / "pi-sessions")
           and _argv_val(_argv_w, "--skill") == str(paths.SKILL / "SKILL.md")
-          and _argv_val(_argv_w, "-e") == str(paths.SKILL / "extensions" / "profile.ts")
-          and _argv_all(_argv_w, "-e") == [str(paths.SKILL / "extensions" / "profile.ts"), str(paths.SKILL / "extensions" / "question.ts"), str(paths.SKILL / "extensions" / "web-search.ts")]
-          and _argv_all(_argv_f, "-e") == [str(paths.SKILL / "extensions" / "profile.ts"), str(paths.SKILL / "extensions" / "question.ts"), str(paths.SKILL / "extensions" / "web-search.ts")]
+          and _argv_val(_argv_w, "-e") == str(paths.shipped_extensions()[0])
+          and _argv_all(_argv_w, "-e") == [str(p) for p in paths.shipped_extensions()]
+          and _argv_all(_argv_f, "-e") == [str(p) for p in paths.shipped_extensions()]
           and _argv_val(_argv_w, "--profile") == "worker"
           and "--profile-keep-model" in _argv_w
           and "--append-system-prompt" not in _argv_w and "--tools" not in _argv_w
@@ -2382,10 +2510,11 @@ def selftest() -> int:
           and "--exclude-tools" not in _argv_n,
           f"worker={_argv_w} foreman={_argv_f} plain={_argv_n}")
 
-    _role_parsed = {r: spawn.parse_model(spawn.role_model(r)) for r in (*paths.ROLES, "angel")}
+    _role_parsed = {r: [spawn.parse_model(e) for e in spawn.role_models(r)] for r in (*paths.ROLES, "angel")}
     check("pi-unit: real role pins parse (R2 per-role id+thinking)",
-          all(ref.partition("/")[0] and ref.partition("/")[2]
-              and lvl in spawn.THINKING_LEVELS for ref, lvl in _role_parsed.values()),
+          all(entries and all(ref.partition("/")[0] and ref.partition("/")[2]
+              and lvl in spawn.THINKING_LEVELS for ref, lvl in entries)
+              for entries in _role_parsed.values()),
           f"parsed={_role_parsed}")
 
     _sess_dir = paths.pi_sessions_dir()
@@ -2557,6 +2686,7 @@ def selftest() -> int:
 
     _iso_scripts = Path(__file__).resolve().parent.parent
     _iso_code = "from orq_impl import paths; print(paths.TMP)"
+    _default_base = str(Path.home() / ".local/state/ordo")
     _live_dir = Path.home() / ".local" / "state" / "angel"
     _live_env = dict(os.environ, ORDO_PI_TMP=str(_live_dir))
     _live_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
@@ -2570,7 +2700,7 @@ def selftest() -> int:
     check("pi-unit: ORDO_PI_TMP=live refused at import; ORQ_TMP ignored; unscoped default",
           _live_proc.returncode != 0 and "refusing ORDO_PI_TMP" in (_live_proc.stderr + _live_proc.stdout)
           and _leak_proc.returncode == 0
-          and _leak_proc.stdout.strip() == "/tmp/opencode/ordopi-state/trees/unscoped",
+          and _leak_proc.stdout.strip() == _default_base + "/trees/unscoped",
           f"live_rc={_live_proc.returncode} leak={_leak_proc.stdout.strip()!r} leak_rc={_leak_proc.returncode}")
 
     _ws_env = dict(_clean_env, HERDR_WORKSPACE_ID="w6")
@@ -2581,9 +2711,9 @@ def selftest() -> int:
                                 env=_pane_env, capture_output=True, text=True)
     check("pi-unit: per-tree state root derives workspace, pane-prefix fallback, distinct trees",
           _ws_proc.returncode == 0
-          and _ws_proc.stdout.strip() == "/tmp/opencode/ordopi-state/trees/w6"
+          and _ws_proc.stdout.strip() == _default_base + "/trees/w6"
           and _pane_proc.returncode == 0
-          and _pane_proc.stdout.strip() == "/tmp/opencode/ordopi-state/trees/w7",
+          and _pane_proc.stdout.strip() == _default_base + "/trees/w7",
           f"ws={_ws_proc.stdout.strip()!r} pane={_pane_proc.stdout.strip()!r}")
 
     _desc_env = dict(_clean_env, ORDO_PI_TMP=str(_live_dir / "out"))
@@ -2598,8 +2728,16 @@ def selftest() -> int:
           _desc_proc.returncode != 0 and "refusing ORDO_PI_TMP" in (_desc_proc.stderr + _desc_proc.stdout)
           and _rel_proc.returncode != 0 and "refusing ORDO_PI_TMP" in (_rel_proc.stderr + _rel_proc.stdout)
           and _unset_proc.returncode == 0
-          and _unset_proc.stdout.strip() == "/tmp/opencode/ordopi-state/trees/unscoped",
+          and _unset_proc.stdout.strip() == _default_base + "/trees/unscoped",
           f"desc_rc={_desc_proc.returncode} rel_rc={_rel_proc.returncode} unset={_unset_proc.stdout.strip()!r}")
+
+    _ordo_proc = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
+                                env=dict(_clean_env, ORDO_PI_TMP=str(Path.home() / ".local/state/ordo/trees/w1")),
+                                capture_output=True, text=True)
+    check("pi-unit: ORDO_PI_TMP inside persistent ordo base refused",
+          _ordo_proc.returncode != 0
+          and "refusing ORDO_PI_TMP" in (_ordo_proc.stderr + _ordo_proc.stdout),
+          f"ordo_rc={_ordo_proc.returncode} err={(_ordo_proc.stderr + _ordo_proc.stdout).strip()!r}")
 
     _exact_root = Path(tempfile.mkdtemp(prefix="orq-exact-", dir=str(paths.TMP)))
     _exact_w6 = subprocess.run([sys.executable, "-c", _iso_code], cwd=str(_iso_scripts),
@@ -3037,7 +3175,11 @@ def selftest() -> int:
         ext_clean = ext_tmp / "clean"
         ext_clean.mkdir()
         (ext_clean / "herdr-agent-state.ts").write_text("// unrelated\n")
-        (ext_clean / "ordo-profile.ts").symlink_to(paths.SKILL / "extensions" / "profile.ts")
+        for _shipped_ext in paths.shipped_extensions():
+            (ext_clean / f"ordo-{_shipped_ext.name}").symlink_to(_shipped_ext.resolve())
+        ext_partial = ext_tmp / "partial"
+        ext_partial.mkdir()
+        (ext_partial / "ordo-profile.ts").symlink_to((paths.SKILL / "extensions" / "profile.ts").resolve())
         ext_name_conflict = ext_tmp / "ordo-profile.ts"
         ext_name_conflict.write_text("// stale global copy\n")
         ext_web_conflict = ext_tmp / "ordo-web-search.ts"
@@ -3054,19 +3196,24 @@ def selftest() -> int:
         ext_resolved_conflict.symlink_to(ext_resolved_target)
         ext_dir_conflict = ext_tmp / "ordo-extensions-dir.ts"
         ext_dir_conflict.symlink_to(ext_resolved_target.parent)
-        ext_real = _set([(status_doctor, "GLOBAL_EXTENSIONS", ext_clean)])
+        ext_real = _cap((status_doctor, "GLOBAL_EXTENSIONS"),)
         try:
             _doctor_stubs("worker")
+            status_doctor.GLOBAL_EXTENSIONS = ext_clean
             ext_clean_text = _capout(lambda: status_doctor.cmd_doctor(None))[1]
-            clean_conflicts = status_doctor._global_extension_conflicts(ext_clean)
+            clean_conflicts, clean_missing = status_doctor._extension_rule(ext_clean)
             status_doctor.GLOBAL_EXTENSIONS = ext_tmp
             ext_dirty_text = _capout(lambda: status_doctor.cmd_doctor(None))[1]
+            status_doctor.GLOBAL_EXTENSIONS = ext_partial
+            ext_partial_text = _capout(lambda: status_doctor.cmd_doctor(None))[1]
         finally:
             _uncap(ext_real)
             shutil.rmtree(ext_tmp, ignore_errors=True)
-        check("doctor global extensions (new): clean dir with the canonical profile symlink OK; conflicting names and resolving copies FAIL naming each path, one check line",
+        _n_ext = len(paths.shipped_extensions())
+        check("doctor global extensions (new): clean dir with a correct link per shipped extension OK; conflicts and missing links FAIL naming each path, one check line",
               f"OK   no conflicting global ordo extension under {ext_clean}" in ext_clean_text
-              and clean_conflicts == []
+              and f"OK   plain-pi discovery dir supplies every shipped extension ({_n_ext}/{_n_ext} under {ext_clean})" in ext_clean_text
+              and clean_conflicts == [] and clean_missing == []
               and "FAIL conflicting global ordo extension(s):" in ext_dirty_text
               and str(ext_name_conflict) in ext_dirty_text
               and str(ext_web_conflict) in ext_dirty_text
@@ -3074,11 +3221,15 @@ def selftest() -> int:
               and str(ext_resolved_conflict) in ext_dirty_text
               and str(ext_dir_conflict) in ext_dirty_text
               and "remove" in ext_dirty_text
+              and "FAIL plain-pi discovery dir missing shipped extension(s):" in ext_partial_text
+              and str(ext_partial / "ordo-question.ts") in ext_partial_text
+              and str(ext_partial / "ordo-web-search.ts") in ext_partial_text
               and len([l for l in ext_clean_text.splitlines() if "global ordo extension" in l]) == 1
               and len([l for l in ext_dirty_text.splitlines() if "global ordo extension" in l]) == 1
               and status_doctor._global_extension_conflicts(ext_tmp / "missing") == [],
-              f"clean={[l for l in ext_clean_text.splitlines() if 'global ordo' in l]} "
-              f"dirty={[l for l in ext_dirty_text.splitlines() if 'global ordo' in l]}")
+              f"clean={[l for l in ext_clean_text.splitlines() if 'global ordo' in l or 'plain-pi' in l]} "
+              f"dirty={[l for l in ext_dirty_text.splitlines() if 'global ordo' in l]} "
+              f"partial={[l for l in ext_partial_text.splitlines() if 'plain-pi' in l]}")
         d2_tmp = Path(tempfile.mkdtemp(prefix="orq-selftest-ext-d2-", dir=paths.TMP))
         try:
             d2_skill = d2_tmp / "skill"
@@ -3097,6 +3248,59 @@ def selftest() -> int:
                   d2_conflicts == [d2_entry], f"conflicts={d2_conflicts}")
         finally:
             shutil.rmtree(d2_tmp, ignore_errors=True)
+        temp_skill = Path(tempfile.mkdtemp(prefix="orq-selftest-ext-skill-", dir=paths.TMP))
+        (temp_skill / "extensions").mkdir()
+        for _name in ("profile", "question", "web-search", "extra"):
+            (temp_skill / "extensions" / f"{_name}.ts").write_text(f"// {_name}\n")
+        skill_real = _cap((paths, "SKILL"),)
+        try:
+            paths.SKILL = temp_skill
+            _shipped = [p.name for p in paths.shipped_extensions()]
+            _argv_ext = spawn.pi_argv("worker", "worker-ext", "w9:pExt", None, "sid-ext")
+            _ext_rule = status_doctor._extension_rule(temp_skill / "no-links")
+            check("extensions glob (new): extensions/extra.ts joins shipped list, spawn -e and the doctor rule with no code edit",
+                  _shipped == ["extra.ts", "profile.ts", "question.ts", "web-search.ts"]
+                  and [_argv_ext[i + 1] for i, tok in enumerate(_argv_ext) if tok == "-e"] == [str(p) for p in paths.shipped_extensions()]
+                  and _ext_rule == ([], [temp_skill / "no-links" / f"ordo-{name}" for name in _shipped]),
+                  f"shipped={_shipped} rule={_ext_rule}")
+        finally:
+            _uncap(skill_real)
+            shutil.rmtree(temp_skill, ignore_errors=True)
+        link_root = Path(tempfile.mkdtemp(prefix="orq-selftest-ext-link-", dir=paths.TMP))
+        link_real = _cap((status_doctor, "GLOBAL_EXTENSIONS"),)
+        try:
+            status_doctor.GLOBAL_EXTENSIONS = link_root
+            _link_args = argparse.Namespace(link=True)
+            _link_rc1, _ = _capout(lambda: status_doctor.cmd_extensions(_link_args))
+            _expected = [link_root / f"ordo-{p.name}" for p in paths.shipped_extensions()]
+            _created = all(link.is_symlink() and link.resolve() == p.resolve()
+                           for link, p in zip(_expected, paths.shipped_extensions()))
+            _link_rc2, _ = _capout(lambda: status_doctor.cmd_extensions(_link_args))
+            _wrong = _expected[0]
+            _wrong.unlink()
+            _wrong.symlink_to(link_root / "nowhere.ts")
+            _link_rc3, _ = _capout(lambda: status_doctor.cmd_extensions(_link_args))
+            _replaced = _wrong.is_symlink() and _wrong.resolve() == paths.shipped_extensions()[0].resolve()
+            _stale = link_root / "ordo-removed.ts"
+            _stale.symlink_to(link_root / "gone.ts")
+            _unrelated = link_root / "herdr-agent-state.ts"
+            _unrelated.write_text("// keep\n")
+            _link_rc4, _ = _capout(lambda: status_doctor.cmd_extensions(_link_args))
+            _regular = _expected[1]
+            _regular.unlink()
+            _regular.write_text("// mine\n")
+            _link_rc5, _link_text5 = _capout(lambda: status_doctor.cmd_extensions(_link_args))
+            check("extensions --link (new): creates all links, idempotent, replaces a wrong link, removes stale ordo-*, refuses a regular file",
+                  _link_rc1 == 0 and _created and _link_rc2 == 0
+                  and _link_rc3 == 0 and _replaced
+                  and _link_rc4 == 0 and not _stale.is_symlink()
+                  and _unrelated.read_text() == "// keep\n"
+                  and _link_rc5 == 1 and _regular.read_text() == "// mine\n"
+                  and str(_regular) in _link_text5,
+                  f"rc={_link_rc1}/{_link_rc2}/{_link_rc3}/{_link_rc4}/{_link_rc5}")
+        finally:
+            _uncap(link_real)
+            shutil.rmtree(link_root, ignore_errors=True)
         agents_copy = Path(tempfile.mkdtemp(prefix="orq-selftest-doctor-copy-", dir=paths.TMP))
         shutil.copytree(paths.AGENTS, agents_copy, dirs_exist_ok=True)
         copy_real = _set([(paths, "AGENTS", agents_copy)])
@@ -3126,8 +3330,31 @@ def selftest() -> int:
                   and "OK   planner.md Procedure: line" in real_proc_text,
                   f"warn={'WARN planner.md Procedure: line' in proc_text} "
                   f"ok={'OK   planner.md Procedure: line' in real_proc_text}")
-            worker_md.write_bytes(b"---\nmodel: x/y\n---\n\xff\xfe\n")
-            enc_stub = _set([(spawn, "role_model", lambda role: "stub/model-x")])
+            _doc_known = {"opencode-go/deepseek-v4.1-flash", "opencode-go/muse-ember-1.1-free", "opencode-go/subq-savant-1.4-free"}
+            _doc_known_saved = _set([(spawn, "pi_model_refs", lambda: set(_doc_known))])
+            try:
+                rc_list, list_text = _capout(lambda: status_doctor.cmd_doctor(None))
+            finally:
+                _uncap(_doc_known_saved)
+            check("doctor models list (new): accepts ordered models: pins and checks every listed base",
+                  rc_list == 0
+                  and "model scout: opencode-go/subq-savant-1.4-free:low, opencode-go/muse-ember-1.1-free:low" in list_text
+                  and "OK   pi --list-models has opencode-go/muse-ember-1.1-free" in list_text
+                  and "OK   pi --list-models has opencode-go/subq-savant-1.4-free" in list_text,
+                  f"rc={rc_list}")
+            scout_md = agents_copy / "scout.md"
+            scout_original = scout_md.read_text()
+            scout_md.write_text(scout_original.replace("opencode-go/muse-ember-1.1-free:low", "badmodel", 1))
+            rc_badlist, badlist_text = _capout(lambda: status_doctor.cmd_doctor(None))
+            scout_md.write_text(scout_original.replace("models:", "model:", 1))
+            rc_oldkey, oldkey_text = _capout(lambda: status_doctor.cmd_doctor(None))
+            scout_md.write_text(scout_original)
+            check("doctor models list (new): malformed entry and old model: key FAIL scout.md models line",
+                  rc_badlist == 1 and "FAIL scout.md models line" in badlist_text
+                  and rc_oldkey == 1 and "FAIL scout.md models line" in oldkey_text,
+                  f"rc={rc_badlist}/{rc_oldkey}")
+            worker_md.write_bytes(b"---\nmodels: x/y\n---\n\xff\xfe\n")
+            enc_stub = _set([(spawn, "role_models", lambda role: ["stub/model-x"])])
             try:
                 rc_badenc, badenc_text = _capout(lambda: status_doctor.cmd_doctor(None))
             finally:
@@ -3144,7 +3371,7 @@ def selftest() -> int:
         agents_tmp.mkdir(parents=True)
         for _role in (*paths.ROLES, "angel"):
             if _role != "worker":
-                (agents_tmp / f"{_role}.md").write_text("rtk rule\nmodel: stub/model-x\n")
+                (agents_tmp / f"{_role}.md").write_text("rtk rule\nmodels: stub/model-x\n")
         paths.AGENTS = agents_tmp
         paths.caller_role = lambda: "foreman"
         rc_doc, doc_text = _capout(lambda: status_doctor.cmd_doctor(None))
@@ -8069,8 +8296,8 @@ def selftest() -> int:
     persist_real_agents = _cap((paths, "AGENTS"))
     try:
         persist_dir.mkdir(parents=True, exist_ok=True)
-        (persist_dir / "good.md").write_text("---\nmodel: p/m\npersistent: true\n---\n")
-        (persist_dir / "noline.md").write_text("---\nmodel: p/m\n---\n")
+        (persist_dir / "good.md").write_text("---\nmodels: p/m\npersistent: true\n---\n")
+        (persist_dir / "noline.md").write_text("---\nmodels: p/m\n---\n")
         (persist_dir / "bad.md").write_text("---\npersistent: maybe\n---\n")
         paths.AGENTS = persist_dir
 
@@ -8140,7 +8367,7 @@ def selftest() -> int:
                         (paths, "herdr_json"), (paths, "delete_session"), (paths, "require_pane"),
                         (paths, "caller_name"), (paths, "register_chain_dispatch"),
                         (registry, "load_registry"), (registry, "registry_update"),
-                        (spawn, "new_sid"), (spawn, "ensure_watcher"), (time, "sleep"))
+                        (spawn, "new_sid"), (spawn, "ensure_watcher"), (spawn, "role_model"), (time, "sleep"))
     try:
         _set([(paths, "BRIEFS", p_briefs), (paths, "caller_role", lambda: None),
               (paths, "caller_name", lambda: None), (paths, "self_ws", lambda: ""),
@@ -8152,6 +8379,7 @@ def selftest() -> int:
               (registry, "load_registry", lambda: pstate["reg"]),
               (registry, "registry_update", p_registry_update),
               (spawn, "new_sid", p_sid), (spawn, "ensure_watcher", lambda pane: "watcher stub"),
+              (spawn, "role_model", lambda role: "stub/role-model"),
               (time, "sleep", lambda *_a, **_k: None)])
 
         # (b) first prompt on a fresh marker: no reset, one prompt, marker set.

@@ -52,7 +52,8 @@ export function toolsForRole(activeTools: string[], declared: string[]): string[
 }
 
 // Mirrors paths.py _tree_key/OUT: ORDO_PI_TMP is an exact root, else a per-tree
-// dir keyed by herdr workspace (pane prefix as fallback, then unscoped).
+// dir under persistent ~/.local/state/ordo keyed by herdr workspace (pane
+// prefix as fallback, then unscoped).
 export function outDir(env: Record<string, string | undefined> = process.env): string {
 	const tmp = env.ORDO_PI_TMP;
 	if (tmp) return join(tmp.startsWith("~/") ? join(homedir(), tmp.slice(2)) : tmp, "out");
@@ -62,7 +63,7 @@ export function outDir(env: Record<string, string | undefined> = process.env): s
 		if (pane.includes(":")) ws = pane.split(":")[0];
 	}
 	const key = ws.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "") || "unscoped";
-	return `/tmp/opencode/ordopi-state/trees/${key}/out`;
+	return join(homedir(), ".local/state/ordo", "trees", key, "out");
 }
 
 // Agent name from pi argv (`--name <role>-<slug>`); a fallback glob keeps a
@@ -412,11 +413,53 @@ export function resolveSkillFile(name: string): string | undefined {
 	return undefined;
 }
 
+export const ROLE_ENTRY = "ordo-profile";
+
+export function explicitProfileRole(argv: string[] = process.argv): string | undefined {
+	for (let i = 0; i < argv.length; i++) {
+		const arg = String(argv[i]);
+		let v: string | undefined;
+		if (arg === "--profile" && i + 1 < argv.length) v = String(argv[i + 1]);
+		else if (arg.startsWith("--profile=")) v = arg.slice("--profile=".length);
+		if (v !== undefined) return v.trim() || undefined;
+	}
+	return undefined;
+}
+
+export function storedProfileRole(ctx: { sessionManager?: SessionManagerLike } | undefined): string | undefined {
+	const entries = ctx?.sessionManager?.getBranch?.() ?? ctx?.sessionManager?.getEntries?.() ?? [];
+	if (!Array.isArray(entries)) return undefined;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const e: any = entries[i];
+		if (!e || e.type !== "custom" || e.customType !== ROLE_ENTRY) continue;
+		const role = e.data?.role;
+		if (typeof role === "string" && ROLES.includes(role)) return role;
+	}
+	return undefined;
+}
+
+export function effectiveProfileRole(pi: { getFlag: (name: string) => any }, ctx: { sessionManager?: SessionManagerLike } | undefined, argv: string[] = process.argv): string | undefined {
+	const explicit = explicitProfileRole(argv);
+	if (explicit) return explicit;
+	const stored = storedProfileRole(ctx);
+	if (stored) return stored;
+	const flag = pi?.getFlag?.("profile");
+	if (flag == null) return undefined;
+	const role = String(flag).trim();
+	return role || undefined;
+}
+
 // Local structural types only (no pi package imports).
+type SessionManagerLike = {
+	getBranch?: () => any[];
+	getEntries?: () => any[];
+	getSessionFile?: () => string | null | undefined;
+};
 type CtxLike = {
 	cwd?: string;
 	ui: { notify: (msg: string, kind: string) => void; setStatus: (key: string, text: string) => void };
 	modelRegistry: { find: (provider: string, id: string) => any };
+	sessionManager?: SessionManagerLike;
 };
 type PiLike = {
 	registerFlag: (name: string, opts: any) => void;
@@ -427,6 +470,7 @@ type PiLike = {
 	setThinkingLevel: (level: string) => void;
 	setActiveTools: (tools: string[]) => void;
 	getActiveTools: () => string[];
+	appendEntry?: (customType: string, data?: any) => void;
 };
 
 export default function profileExtension(pi: PiLike) {
@@ -438,6 +482,15 @@ export default function profileExtension(pi: PiLike) {
 	let activeRole: string | undefined;
 	let activeWrites: string[] | undefined;
 	let activeBody = "";
+
+	function persistRole(pi: PiLike, ctx: CtxLike, role: string): void {
+		try {
+			if (typeof pi.appendEntry !== "function") return;
+			if (!ctx.sessionManager?.getSessionFile?.()) return;
+			if (storedProfileRole(ctx) === role) return;
+			pi.appendEntry(ROLE_ENTRY, { role });
+		} catch {}
+	}
 
 	async function applyProfile(roleArg: string, ctx: CtxLike, keepModel: boolean): Promise<boolean> {
 		const role = String(roleArg ?? "").trim();
@@ -456,8 +509,8 @@ export default function profileExtension(pi: PiLike) {
 			const close = allLines.findIndex((l, i) => i > 0 && l.trim() === "---");
 			if (close > 0) fmLines = allLines.slice(1, close);
 		}
-		const m = fmLines.find((l) => /^model:\s*/.test(l));
-		if (!m) return fail(`profile: no model: line in agents/${role}.md`);
+		const m = fmLines.find((l) => /^models:\s*/.test(l));
+		if (!m) return fail(`profile: no models: line in agents/${role}.md`);
 		const t = fmLines.find((l) => /^tools:\s*/.test(l));
 		if (!t) return fail(`profile: no tools: line in agents/${role}.md`);
 		const declared = t.replace(/^tools:\s*/, "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -485,9 +538,13 @@ export default function profileExtension(pi: PiLike) {
 				if (body) skillBodies.push(body);
 			}
 		}
-		let parsed: ReturnType<typeof parseModel>;
-		try { parsed = parseModel(m.replace(/^model:\s*/, "").trim()); }
-		catch { return fail(`profile: bad model line in agents/${role}.md`); }
+		const rawModels = m.replace(/^models:\s*/, "").trim();
+		if (!rawModels) return fail(`profile: empty models: line in agents/${role}.md`);
+		const modelEntries = rawModels.split(",").map((s) => s.trim());
+		if (modelEntries.some((s) => !s)) return fail(`profile: bad models: line in agents/${role}.md`);
+		const parsedModels: ReturnType<typeof parseModel>[] = [];
+		try { for (const entry of modelEntries) parsedModels.push(parseModel(entry)); }
+		catch { return fail(`profile: bad models: line in agents/${role}.md`); }
 		// writes: optional comma-separated globs ($OUT/$NAME); absent = unrestricted.
 		const w = fmLines.find((l) => /^writes:\s*/.test(l));
 		let writes: string[] | undefined;
@@ -497,17 +554,24 @@ export default function profileExtension(pi: PiLike) {
 			writes = expandWrites(raw, outDir(), agentNameFromArgv(process.argv, role));
 		}
 		if (!keepModel) {
-			const model = ctx.modelRegistry.find(parsed.provider, parsed.id);
-			if (!model) return fail(`profile: model not found ${parsed.provider}/${parsed.id}`);
-			const ok = await pi.setModel(model);
-			if (!ok) return fail(`profile: model unavailable ${parsed.provider}/${parsed.id}`);
-			pi.setThinkingLevel(parsed.level);
+			let applied = false;
+			for (const parsed of parsedModels) {
+				const model = ctx.modelRegistry.find(parsed.provider, parsed.id);
+				if (!model) continue;
+				const ok = await pi.setModel(model);
+				if (!ok) continue;
+				pi.setThinkingLevel(parsed.level);
+				applied = true;
+				break;
+			}
+			if (!applied) return fail(`profile: no model available from models: ${modelEntries.join(", ")}`);
 		}
 		pi.setActiveTools(usable);
 		activeRole = role;
 		activeWrites = writes;
 		activeBody = [stripFrontmatter(text), ...skillBodies].filter(Boolean).join("\n\n");
 		ctx.ui.setStatus("profile", `profile: ${role}`);
+		persistRole(pi, ctx, role);
 		return true;
 	}
 
@@ -515,7 +579,7 @@ export default function profileExtension(pi: PiLike) {
 	pi.registerFlag("profile-keep-model", { description: "Keep model/thinking from argv, apply only prompt/tools/status", type: "boolean", default: false });
 
 	pi.on("session_start", async (_event: any, ctx: CtxLike) => {
-		const role = pi.getFlag("profile");
+		const role = effectiveProfileRole(pi, ctx);
 		if (role == null || role === "") return;
 		await applyProfile(String(role), ctx, Boolean(pi.getFlag("profile-keep-model")));
 	});
@@ -523,6 +587,14 @@ export default function profileExtension(pi: PiLike) {
 	pi.on("before_agent_start", (event: any) => {
 		if (!activeRole) return undefined;
 		return { systemPrompt: event.systemPrompt + "\n\n" + activeBody };
+	});
+
+	pi.on("resources_discover", () => {
+		const dir = resolveAgentsDir();
+		if (!dir) return undefined;
+		const file = resolve(dir, "..", "SKILL.md");
+		try { if (statSync(file).isFile()) return { skillPaths: [file] }; } catch {}
+		return undefined;
 	});
 
 	// One hook for the writes: allow-list: write/edit targets plus a static

@@ -53,6 +53,30 @@ python3 scripts/orq.py verify my-task
 python3 scripts/orq.py land my-task --commit <ref>
 ```
 
+## STT install and paths
+
+Install whisper.cpp locally (then transcription is offline):
+
+```sh
+mkdir -p ~/.local/share/ordo-stt/{bin,models,src}
+git clone --depth 1 https://github.com/ggml-org/whisper.cpp ~/.local/share/ordo-stt/src/whisper.cpp
+cmake -S ~/.local/share/ordo-stt/src/whisper.cpp -B ~/.local/share/ordo-stt/src/whisper.cpp/build -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF
+cmake --build ~/.local/share/ordo-stt/src/whisper.cpp/build --target whisper-cli -j8
+install -m755 ~/.local/share/ordo-stt/src/whisper.cpp/build/bin/whisper-cli ~/.local/share/ordo-stt/bin/whisper-cli
+curl -fL --retry 3 -o ~/.local/share/ordo-stt/models/ggml-base.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+```
+
+Defaults: `ORDO_STT_BIN` -> `~/.local/share/ordo-stt/bin/whisper-cli`,
+`ORDO_STT_MODEL` -> `~/.local/share/ordo-stt/models/ggml-base.en.bin`,
+`ORDO_STT_CAPTURE_BIN` -> `parec`.
+
+Double-Esc (within 350 ms) starts recording; single Esc stops and transcribes locally with
+`whisper-cli`, then appends the transcript to the editor for review (no auto-submit). The
+status/widget show `● REC` + live bars and `… transcribing`; on success the status shows
+`✓ stt inserted` and the widget shows `✓ inserted <n> chars: <text>`, while errors show
+`✗ stt: <message>` in both. Set `"doubleEscapeAction": "none"` in Pi settings so Pi's own
+double-Esc action does not swallow the gesture.
+
 ## Where to read more
 
 - `SKILL.md` - core procedure for every role.

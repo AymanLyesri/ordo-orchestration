@@ -18,7 +18,9 @@ const savedEnv: Record<string, string | undefined> = {
 	HERDR_PANE_ID: process.env.HERDR_PANE_ID,
 };
 const tempDirs: string[] = [];
+const savedArgv = process.argv;
 afterEach(() => {
+	process.argv = savedArgv;
 	for (const [key, value] of Object.entries(savedEnv)) {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
@@ -26,8 +28,9 @@ afterEach(() => {
 	for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?: Record<string, any>; activeTools?: string[]; cwd?: string } = {}) {
+function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?: Record<string, any>; activeTools?: string[]; cwd?: string; sessionManager?: any; noAppendEntry?: boolean } = {}) {
 	const calls: string[] = [];
+	const entries: any[] = [];
 	const handlers: Record<string, any> = {};
 	const flagOpts: Record<string, any> = {};
 	let commandHandler: any;
@@ -41,9 +44,11 @@ function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?:
 		setThinkingLevel: (l: string) => calls.push(`setThinkingLevel:${l}`),
 		setActiveTools: (t: string[]) => calls.push(`setActiveTools:${t.join(",")}`),
 		getActiveTools: () => opts.activeTools ?? ["read", "bash", "edit", "write", "grep", "find", "ls"],
+		appendEntry: (customType: string, data?: any) => { entries.push({ type: "custom", customType, data }); },
 		getAllTools: () => [],
 		getThinkingLevel: () => "medium",
 	};
+	if (opts.noAppendEntry) delete pi.appendEntry;
 	const notifications: any[] = [];
 	const statuses: any[] = [];
 	const ctx: any = {
@@ -58,18 +63,26 @@ function makeHarness(opts: { setModelResult?: boolean; findResult?: any; flags?:
 				return { provider: p, id };
 			},
 		},
+		...(opts.sessionManager ? { sessionManager: opts.sessionManager } : {}),
 	};
 	profileExtension(pi);
 	calls.length = 0; // registration noise
-	return { pi, ctx, handlers, calls, notifications, statuses, flagOpts, getCommand: () => commandHandler };
+	return { pi, ctx, handlers, calls, notifications, statuses, flagOpts, entries, getCommand: () => commandHandler };
 }
 const setters = (calls: string[]) => calls.filter((c) => /^(setModel|setThinkingLevel|setActiveTools|setStatus)/.test(c));
 // Pins live in agents/<role>.md (single source); tests read them instead of hardcoding.
-function pinnedModel(role: string) {
+function pinnedModels(role: string) {
 	const text = readFileSync(join(resolveAgentsDir()!, `${role}.md`), "utf8");
-	const line = text.match(/^model:\s*(.+)$/m)![1].trim();
-	const m = parseModel(line);
-	return { ref: `${m.provider}/${m.id}`, level: m.level };
+	const line = text.match(/^models:\s*(.+)$/m)![1].trim();
+	return line.split(",").map((s) => s.trim()).filter(Boolean).map((raw) => {
+		const m = parseModel(raw);
+		return { ref: `${m.provider}/${m.id}`, level: m.level };
+	});
+}
+function pinnedModel(role: string) { return pinnedModels(role)[0]; }
+function pinnedModelsLine(role: string): string {
+	const text = readFileSync(join(resolveAgentsDir()!, `${role}.md`), "utf8");
+	return text.match(/^models:\s*(.+)$/m)![1].trim();
 }
 function frontmatterLine(role: string, key: string): string | undefined {
 	const lines = readFileSync(join(resolveAgentsDir()!, `${role}.md`), "utf8").split("\n");
@@ -81,7 +94,7 @@ const listOf = (line: string) => line.replace(/^[^:]+:\s*/, "").split(",").map((
 
 // The single source of truth this slice ships: explicit per-role tools.
 const EXPECTED_TOOLS: Record<string, string[]> = {
-	angel: ["read", "bash", "edit", "write", "grep", "find", "ls", "question"],
+	angel: ["read", "bash", "edit", "write", "question"],
 	foreman: ["read", "bash", "write", "grep", "find", "ls"],
 	planner: ["read", "bash", "write", "grep", "find", "ls"],
 	researcher: ["read", "bash", "write", "grep", "find", "ls", "web-search"],
@@ -116,7 +129,7 @@ describe("helpers", () => {
 		}
 	});
 	test("stripFrontmatter", () => {
-		expect(stripFrontmatter("---\nmodel: x/y\n---\n\n\nBody line\n")).toBe("Body line\n");
+		expect(stripFrontmatter("---\nmodels: x/y\n---\n\n\nBody line\n")).toBe("Body line\n");
 		expect(stripFrontmatter("no frontmatter\nbody")).toBe("no frontmatter\nbody");
 		expect(stripFrontmatter("\n\nhello")).toBe("hello");
 	});
@@ -247,7 +260,7 @@ describe("(c) failure cases: error + zero mutation after prior good apply", () =
 		h.calls.length = 0; h.notifications.length = 0;
 		h.pi.getFlag = () => undefined;
 		await h.getCommand()("planner", h.ctx);
-		expect(h.notifications).toEqual([{ msg: `profile: model not found ${pinnedModel("planner").ref}`, kind: "error" }]);
+		expect(h.notifications).toEqual([{ msg: `profile: no model available from models: ${pinnedModelsLine("planner")}`, kind: "error" }]);
 		expect(h.calls).toEqual([]); // find is not a setter; zero setters recorded
 		expect(h.handlers.before_agent_start({ systemPrompt: "B" }).systemPrompt).toContain("You are the worker");
 	});
@@ -259,7 +272,7 @@ describe("(c) failure cases: error + zero mutation after prior good apply", () =
 		h.calls.length = 0; h.notifications.length = 0;
 		h.pi.getFlag = () => undefined;
 		await h.getCommand()("planner", h.ctx);
-		expect(h.notifications).toEqual([{ msg: `profile: model unavailable ${pinnedModel("planner").ref}`, kind: "error" }]);
+		expect(h.notifications).toEqual([{ msg: `profile: no model available from models: ${pinnedModelsLine("planner")}`, kind: "error" }]);
 		// only the failed setModel attempt; no setThinkingLevel/setActiveTools/setStatus
 		expect(h.calls).toEqual([`setModel:${pinnedModel("planner").ref}`]);
 		expect(h.handlers.before_agent_start({ systemPrompt: "B" }).systemPrompt).toContain("You are the worker");
@@ -305,7 +318,7 @@ describe("(e) tools: frontmatter", () => {
 		process.env.ORQ_AGENTS_DIR = dir;
 		return makeHarness({ activeTools });
 	};
-	const header = "---\nmodel: opencode-go/muse-ember-1.1-free:max\n";
+	const header = "---\nmodels: opencode-go/muse-ember-1.1-free:max\n";
 	test("temp agents dir: tools line drives setActiveTools order", async () => {
 		const h = tempWorker(`${header}tools: read,question,bash\n---\n\nYou are the worker (temp).\n`);
 		await h.getCommand()("worker", h.ctx);
@@ -349,16 +362,16 @@ describe("(e) tools: frontmatter", () => {
 		expect(h.calls.some((c) => c.startsWith("setModel:"))).toBe(false);
 		expect(setters(h.calls)).toEqual([]);
 	});
-	test("body model: line ignored when frontmatter has none -> no model error", async () => {
-		const h = tempWorker("---\ntools: read\n---\n\nmodel: opencode-go/muse-ember-1.1-free:max\nYou are the worker (temp).\n");
+	test("body models: line ignored when frontmatter has none -> no models error", async () => {
+		const h = tempWorker("---\ntools: read\n---\n\nmodels: opencode-go/muse-ember-1.1-free:max\nYou are the worker (temp).\n");
 		await h.getCommand()("worker", h.ctx);
-		expect(h.notifications).toEqual([{ msg: "profile: no model: line in agents/worker.md", kind: "error" }]);
+		expect(h.notifications).toEqual([{ msg: "profile: no models: line in agents/worker.md", kind: "error" }]);
 		expect(setters(h.calls)).toEqual([]);
 	});
 });
 
 describe("(g) skills: frontmatter", () => {
-	const header = "---\nmodel: opencode-go/muse-ember-1.1-free:max\n";
+	const header = "---\nmodels: opencode-go/muse-ember-1.1-free:max\n";
 	const tempWorker = (skillsLine: string | undefined, activeTools?: string[]) => {
 		const dir = mkdtempSync(join(tmpdir(), "orq-skills-agents-"));
 		tempDirs.push(dir);
@@ -565,7 +578,7 @@ describe("(f) real profiles", () => {
 });
 
 describe("(i) writes: guard", () => {
-	const header = "---\nmodel: opencode-go/muse-ember-1.1-free:max\n";
+	const header = "---\nmodels: opencode-go/muse-ember-1.1-free:max\n";
 	const tempProfile = (role: string, fm: string, cwd?: string) => {
 		const dir = mkdtempSync(join(tmpdir(), "orq-writes-agents-"));
 		tempDirs.push(dir);
@@ -601,13 +614,13 @@ describe("(i) writes: guard", () => {
 		set({ ORDO_PI_TMP: "/tmp/x", HERDR_WORKSPACE_ID: "w9" });
 		expect(outDir()).toBe("/tmp/x/out");
 		set({ HERDR_WORKSPACE_ID: "w9" });
-		expect(outDir()).toBe("/tmp/opencode/ordopi-state/trees/w9/out");
+		expect(outDir()).toBe(join(homedir(), ".local/state/ordo", "trees", "w9", "out"));
 		set({ HERDR_PANE_ID: "w3:p1" });
-		expect(outDir()).toBe("/tmp/opencode/ordopi-state/trees/w3/out");
+		expect(outDir()).toBe(join(homedir(), ".local/state/ordo", "trees", "w3", "out"));
 		set({});
-		expect(outDir()).toBe("/tmp/opencode/ordopi-state/trees/unscoped/out");
+		expect(outDir()).toBe(join(homedir(), ".local/state/ordo", "trees", "unscoped", "out"));
 		set({ HERDR_WORKSPACE_ID: " w 9.. " });
-		expect(outDir()).toBe("/tmp/opencode/ordopi-state/trees/w_9/out");
+		expect(outDir()).toBe(join(homedir(), ".local/state/ordo", "trees", "w_9", "out"));
 		set({ ORDO_PI_TMP: "~/x" });
 		expect(outDir()).toBe(join(homedir(), "x", "out"));
 	});
@@ -758,5 +771,166 @@ describe("(i) writes: guard", () => {
 			expect(h.handlers.tool_call({ toolName: "write", input: { path: "/tmp/any" } }, h.ctx)).toBeUndefined();
 			expect(h.handlers.tool_call({ toolName: "bash", input: { command: "rm -rf /tmp/x" } }, h.ctx)).toBeUndefined();
 		}
+	});
+});
+
+describe("(j) models: list", () => {
+	const tempModels = (modelsLine: string) => {
+		const dir = mkdtempSync(join(tmpdir(), "orq-models-agents-"));
+		tempDirs.push(dir);
+		writeFileSync(join(dir, "worker.md"), `---\n${modelsLine}\ntools: read\n---\n\nYou are the worker (temp).\n`);
+		process.env.ORQ_AGENTS_DIR = dir;
+		return makeHarness({});
+	};
+	test("models list: registry miss and setModel false fall through; first success wins", async () => {
+		const h = tempModels("models: prov/one:low, prov/two:max, prov/three:minimal");
+		h.ctx.modelRegistry.find = (p: string, id: string) => `${p}/${id}` === "prov/one" ? undefined : { provider: p, id };
+		h.pi.setModel = async (m: any) => {
+			h.calls.push(`setModel:${m.provider}/${m.id}`);
+			return `${m.provider}/${m.id}` !== "prov/two";
+		};
+		await h.getCommand()("worker", h.ctx);
+		expect(h.calls).toEqual([
+			"setModel:prov/two", "setModel:prov/three", "setThinkingLevel:minimal",
+			"setActiveTools:read", "setStatus:profile:profile: worker",
+		]);
+		expect(h.notifications).toEqual([]);
+		const ok = tempModels("models: prov/one:low, prov/two:max");
+		await ok.getCommand()("worker", ok.ctx);
+		expect(ok.calls).toEqual([
+			"setModel:prov/one", "setThinkingLevel:low", "setActiveTools:read", "setStatus:profile:profile: worker",
+		]);
+	});
+	test("models list: all entries fail -> one error naming the list, zero other setters", async () => {
+		const h = tempModels("models: prov/one:low, prov/two:max");
+		h.pi.setModel = async (m: any) => { h.calls.push(`setModel:${m.provider}/${m.id}`); return false; };
+		await h.getCommand()("worker", h.ctx);
+		expect(h.notifications).toEqual([{ msg: "profile: no model available from models: prov/one:low, prov/two:max", kind: "error" }]);
+		expect(h.calls).toEqual(["setModel:prov/one", "setModel:prov/two"]);
+	});
+	test("models list: empty line and empty/malformed entries are load errors before setters", async () => {
+		for (const [line, expected] of [
+			["models:", "profile: empty models: line in agents/worker.md"],
+			["models: prov/one:low, ", "profile: bad models: line in agents/worker.md"],
+			["models: bad", "profile: bad models: line in agents/worker.md"],
+		] as const) {
+			const h = tempModels(line);
+			await h.getCommand()("worker", h.ctx);
+			expect(h.notifications).toEqual([{ msg: expected, kind: "error" }]);
+			expect(setters(h.calls)).toEqual([]);
+		}
+	});
+});
+
+describe("(k) role persistence and restore", () => {
+	const withSession = (branch: any[] = []) => ({
+		getBranch: () => branch,
+		getEntries: () => branch,
+		getSessionFile: () => "/tmp/ordo-test-session.jsonl",
+	});
+	const roleEntry = (role: string) => ({ type: "custom", customType: "ordo-profile", data: { role } });
+
+	test("explicit --profile worker argv persists role once", async () => {
+		process.argv = ["pi", "--profile", "worker"];
+		const branch: any[] = [];
+		const h = makeHarness({ flags: { profile: "angel" }, sessionManager: withSession(branch) });
+		await h.handlers.session_start({}, h.ctx);
+		expect(h.entries).toEqual([roleEntry("worker")]);
+		expect(h.statuses).toEqual([["profile", "profile: worker"]]);
+	});
+	test("restored session with branch entry worker beats default angel flag, no duplicate", async () => {
+		process.argv = ["pi"];
+		const branch = [roleEntry("worker")];
+		const h = makeHarness({ flags: { profile: "angel" }, sessionManager: withSession(branch) });
+		await h.handlers.session_start({}, h.ctx);
+		const w = pinnedModel("worker");
+		expect(h.calls).toEqual([
+			`setModel:${w.ref}`,
+			`setThinkingLevel:${w.level}`,
+			"setActiveTools:read,bash,edit,write,grep,find,ls",
+			"setStatus:profile:profile: worker",
+		]);
+		expect(h.entries).toEqual([]);
+		const out = h.handlers.before_agent_start({ systemPrompt: "BASE" });
+		expect(out.systemPrompt.startsWith("BASE\n\nYou are the worker")).toBe(true);
+	});
+	test("explicit --profile=planner overrides stored worker and persists planner", async () => {
+		process.argv = ["pi", "--profile=planner"];
+		const branch = [roleEntry("worker")];
+		const h = makeHarness({ flags: { profile: "angel" }, sessionManager: withSession(branch) });
+		await h.handlers.session_start({}, h.ctx);
+		expect(h.statuses).toEqual([["profile", "profile: planner"]]);
+		expect(h.entries).toEqual([roleEntry("planner")]);
+	});
+	test("malformed/unknown stored entries ignored and fall back to flag", async () => {
+		process.argv = ["pi"];
+		const branch = [
+			roleEntry("bogus"),
+			{ type: "custom", customType: "ordo-profile", data: null },
+			{ type: "custom", customType: "other", data: { role: "worker" } },
+		];
+		const h = makeHarness({ flags: { profile: "planner" }, sessionManager: withSession(branch) });
+		await h.handlers.session_start({}, h.ctx);
+		expect(h.statuses).toEqual([["profile", "profile: planner"]]);
+	});
+	test("falsy getSessionFile keeps planner applied but does not persist", async () => {
+		process.argv = ["pi", "--profile", "planner"];
+		const branch = [roleEntry("worker")];
+		const sessionManager = { getBranch: () => branch, getEntries: () => branch, getSessionFile: () => null };
+		const h = makeHarness({ flags: { profile: "angel" }, sessionManager });
+		await h.handlers.session_start({}, h.ctx);
+		const p = pinnedModel("planner");
+		expect(h.calls).toEqual([
+			`setModel:${p.ref}`,
+			`setThinkingLevel:${p.level}`,
+			"setActiveTools:read,bash,write,grep,find,ls",
+			"setStatus:profile:profile: planner",
+		]);
+		expect(h.statuses).toEqual([["profile", "profile: planner"]]);
+		expect(h.entries).toEqual([]);
+	});
+	test("missing appendEntry applies --profile worker without persisting", async () => {
+		process.argv = ["pi", "--profile", "worker"];
+		let sessionReads = 0;
+		const sessionManager = {
+			getBranch: () => [],
+			getEntries: () => [],
+			getSessionFile: () => { sessionReads++; return "/tmp/ordo-test-session.jsonl"; },
+		};
+		const h = makeHarness({ flags: { profile: "angel" }, sessionManager, noAppendEntry: true });
+		await h.handlers.session_start({}, h.ctx);
+		const w = pinnedModel("worker");
+		expect(h.calls).toEqual([
+			`setModel:${w.ref}`,
+			`setThinkingLevel:${w.level}`,
+			"setActiveTools:read,bash,edit,write,grep,find,ls",
+			"setStatus:profile:profile: worker",
+		]);
+		expect(h.statuses).toEqual([["profile", "profile: worker"]]);
+		expect(h.notifications).toEqual([]);
+		expect(h.entries).toEqual([]);
+		// Missing appendEntry returns before the session manager is consulted.
+		expect(sessionReads).toBe(0);
+	});
+	test("/profile planner persists and a failure does not", async () => {
+		process.argv = ["pi"];
+		const branch = [roleEntry("worker")];
+		const h = makeHarness({ flags: { profile: "worker" }, sessionManager: withSession(branch) });
+		await h.getCommand()("planner", h.ctx);
+		expect(h.entries).toEqual([roleEntry("planner")]);
+		await h.getCommand()("bogus", h.ctx);
+		expect(h.entries).toEqual([roleEntry("planner")]);
+	});
+	test("resources_discover advertises sibling SKILL.md only when present", () => {
+		const h = makeHarness();
+		const discover = h.handlers.resources_discover;
+		expect(typeof discover).toBe("function");
+		const file = join(resolveAgentsDir()!, "..", "SKILL.md");
+		expect(discover()).toEqual({ skillPaths: [file] });
+		expect(existsSync(file)).toBe(true);
+		const dir = mkdtempSync(join(tmpdir(), "orq-discover-agents-"));
+		tempDirs.push(dir);
+		process.env.ORQ_AGENTS_DIR = dir;
+		expect(discover()).toBeUndefined();
 	});
 });

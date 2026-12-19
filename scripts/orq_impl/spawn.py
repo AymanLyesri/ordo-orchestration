@@ -24,15 +24,43 @@ from . import paths, registry
 START_TIMEOUT_MS = 30000
 
 
-def role_model(role: str) -> str:
+def role_models(role: str) -> list[str]:
+    """Ordered `models:` list in agents/<role>.md; empty entries refused."""
+    profile = paths.AGENTS / f"{role}.md"
     try:
-        text = (paths.AGENTS / f"{role}.md").read_text()
+        text = profile.read_text()
     except OSError as error:
         raise paths.OrqError(f"no role profile for {role}: {error}") from error
-    found = re.search(r"^model:\s*(.+)$", text, re.MULTILINE)
+    found = re.search(r"^models:[ \t]*(.*)$", text, re.MULTILINE)
     if not found:
-        raise paths.OrqError(f"no model: line in {paths.AGENTS / f'{role}.md'}")
-    return found.group(1).strip()
+        raise paths.OrqError(f"no models: line in {profile}")
+    entries = [part.strip() for part in found.group(1).split(",")]
+    if not entries or any(not entry for entry in entries):
+        raise paths.OrqError(f"bad models: line in {profile} (want comma-separated provider/model[:thinking])")
+    return entries
+
+
+def pi_model_refs() -> set[str]:
+    """`provider/model` refs in `pi --list-models`; empty when pi is unavailable."""
+    try:
+        proc = paths.run(["pi", "--list-models"], timeout=30)
+    except Exception:
+        return set()
+    if proc.returncode != 0:
+        return set()
+    return {f"{parts[0]}/{parts[1]}" for parts in (line.split() for line in (proc.stdout or "").splitlines()) if len(parts) >= 2}
+
+
+def role_model(role: str) -> str:
+    """First `models:` entry pi's model list knows (spawn preflight)."""
+    entries = role_models(role)
+    for entry in entries:
+        parse_model(entry)
+    known = pi_model_refs()
+    for entry in entries:
+        if parse_model(entry)[0] in known:
+            return entry
+    raise paths.OrqError(f"no models: entry known to pi in {paths.AGENTS / f'{role}.md'} ({', '.join(entries)})")
 
 
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -88,7 +116,8 @@ def pi_argv(role: str, name: str, pane_id: str, override: str | None, sid: str) 
     if override is not None:
         model_ref, level = parse_model(override)
         tail += ["--model", model_ref, "--thinking", level]
-    tail += ["-e", str(paths.SKILL / "extensions" / "profile.ts"), "-e", str(paths.SKILL / "extensions" / "question.ts"), "-e", str(paths.SKILL / "extensions" / "web-search.ts"), "--profile", role]
+    tail += [tok for p in paths.shipped_extensions() for tok in ("-e", str(p))]
+    tail += ["--profile", role]
     if override is not None:
         tail.append("--profile-keep-model")
     return [
