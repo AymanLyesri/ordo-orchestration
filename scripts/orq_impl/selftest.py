@@ -2218,7 +2218,7 @@ def selftest() -> int:
 
     def s_registry_ok(mutate):
         sstate["registry_calls"] += 1
-        data: dict = {}
+        data: dict = sstate.get("registry_seed") or {}
         mutate(data)
         sstate["registry_data"] = data
 
@@ -2271,7 +2271,9 @@ def selftest() -> int:
               and reg.get("stage") == "working"
               and reg.get("agents", {}).get("worker-ordofix", {}).get("role") == "worker"
               and reg.get("agents", {}).get("worker-ordofix", {}).get("sid") == "stub-sid"
-              and reg.get("agents", {}).get("worker-ordofix", {}).get("prompted_sid", "missing") is None,
+              and reg.get("agents", {}).get("worker-ordofix", {}).get("prompted_sid", "missing") is None
+              and "parent" in reg.get("agents", {}).get("worker-ordofix", {})
+              and reg.get("agents", {}).get("worker-ordofix", {}).get("parent") is None,
               f"rc={rc_spawn_ok} out={out_text.strip()!r} reg={reg}")
         _start_cmds = [c for c in sstate["run"] if c[:3] == ["herdr", "agent", "start"]]
         check("cleanstart: fresh spawn generates sid once, pi argv with no initial message",
@@ -2286,6 +2288,49 @@ def selftest() -> int:
               and "--append-system-prompt" not in _start_cmds[0]
               and not any("opencode" in tok or tok == "serve" for c in sstate["run"] for tok in c),
               f"sid={sstate.get('sid')} start={_start_cmds}")
+
+        _caller_calls: list[int] = []
+        paths.caller_name = lambda: _caller_calls.append(1) or "foreman-ordofix"
+        try:
+            s_setup(ok=True)
+            rc_parent, _out_parent = _capout(lambda: cli.main(["spawn", "worker", "ordofix"]))
+        finally:
+            paths.caller_name = lambda: None
+        _parent_entry = ((sstate["registry_data"] or {}).get("ordofix", {})
+                         .get("agents", {}).get("worker-ordofix", {}))
+        check("spawn parent: named caller stored, resolved once, other fields intact",
+              rc_parent == 0 and _parent_entry.get("parent") == "foreman-ordofix"
+              and _parent_entry.get("role") == "worker"
+              and _parent_entry.get("sid") == "stub-sid"
+              and _parent_entry.get("prompted_sid", "missing") is None
+              and len(_caller_calls) == 1,
+              f"rc={rc_parent} calls={len(_caller_calls)} entry={_parent_entry}")
+
+        s_setup(ok=True)
+        sstate["registry_seed"] = {
+            "extload": {"task": "base", "stage": "working", "agents": {}},
+            "extload-2": {"task": "part", "stage": "planning", "agents": {}},
+        }
+        rc_full, _out_full = _capout(lambda: cli.main(["spawn", "worker", "extload-2"]))
+        _full_data = sstate["registry_data"] or {}
+        _full_agents = _full_data.get("extload-2", {}).get("agents", {})
+        check("spawn fullslug: seeded full-slug record wins, stage working, family untouched",
+              rc_full == 0
+              and _full_agents.get("worker-extload-2", {}).get("role") == "worker"
+              and _full_agents.get("worker-extload-2", {}).get("sid") == "stub-sid"
+              and _full_data.get("extload-2", {}).get("stage") == "working"
+              and "worker-extload-2" not in _full_data.get("extload", {}).get("agents", {}),
+              f"rc={rc_full} data={_full_data}")
+
+        s_setup(ok=True)
+        sstate["registry_seed"] = {"basefix": {"task": "base", "stage": "working", "agents": {}}}
+        rc_fam, _out_fam = _capout(lambda: cli.main(["spawn", "worker", "basefix-2"]))
+        _fam_data = sstate["registry_data"] or {}
+        check("spawn slice: absent full-slug record falls back to family record",
+              rc_fam == 0 and "basefix-2" not in _fam_data
+              and "worker-basefix-2" in _fam_data.get("basefix", {}).get("agents", {})
+              and _fam_data.get("basefix", {}).get("stage") == "working",
+              f"rc={rc_fam} data={_fam_data}")
 
         # D6: timing logs on the spawn success path (paths.log capture).
         _timing_log: list[str] = []
@@ -2450,7 +2495,7 @@ def selftest() -> int:
         shutil.rmtree(_pm_dir, ignore_errors=True)
 
     # M2: spawn preflight fallback order and no-known-entry notice
-    _pm_rows = {"rows": ["opencode-go muse-ember-1.1-free 1.0M"]}
+    _pm_rows = {"rows": ["opencode-go subq-savant-1.4-free 4.2M"]}
 
     def _pm_run(cmd, timeout=60, cwd=None):
         if cmd[:2] == ["pi", "--list-models"]:
@@ -2460,11 +2505,11 @@ def selftest() -> int:
     _pm_run_saved = _set([(paths, "run", _pm_run)])
     try:
         _pm_second = spawn.role_model("worker")
-        _pm_rows["rows"] = ["opencode-go subq-savant-1.4-free 4.2M", "opencode-go muse-ember-1.1-free 1.0M"]
+        _pm_rows["rows"] = ["opencode-go deepseek-v4.1-flash 1.0M", "opencode-go subq-savant-1.4-free 4.2M"]
         _pm_first = spawn.role_model("worker")
         check("spawn preflight models (new): first pi-known list entry wins; earlier unknown skipped",
-              _pm_first == "opencode-go/subq-savant-1.4-free:max"
-              and _pm_second == "opencode-go/muse-ember-1.1-free:max",
+              _pm_first == "opencode-go/deepseek-v4.1-flash"
+              and _pm_second == "opencode-go/subq-savant-1.4-free:max",
               f"first={_pm_first!r} second={_pm_second!r}")
         _pm_rows["rows"] = ["opencode-go other-model 1M"]
         _pm_all_err = None
@@ -2474,7 +2519,7 @@ def selftest() -> int:
             _pm_all_err = str(error)
         check("spawn preflight models (new): none known -> OrqError names the full list",
               _pm_all_err is not None
-              and "opencode-go/muse-ember-1.1-free:max" in _pm_all_err
+              and "opencode-go/deepseek-v4.1-flash" in _pm_all_err
               and "opencode-go/subq-savant-1.4-free:max" in _pm_all_err,
               f"err={_pm_all_err!r}")
     finally:
@@ -2953,7 +2998,7 @@ def selftest() -> int:
               f"err={fresh_err!r} deleted={fresh_deleted}")
         fresh_calls: list = []
         fresh_deleted.clear()
-        _fresh_reg: dict = {"ordofix": {"agents": {"worker-ordofix": {"role": "worker"}}}}
+        _fresh_reg: dict = {"ordofix": {"agents": {"worker-ordofix": {"role": "worker", "parent": "planner-ordofix"}}}}
 
         def _fresh_ok(*a, **k):
             fresh_calls.append(a)
@@ -2982,7 +3027,8 @@ def selftest() -> int:
               and [d.get("id") for d in fresh_deleted] == ["old-sid"]
               and _fresh_reg["ordofix"]["agents"]["worker-ordofix"].get("sid") == "new-sid"
               and "prompted_sid" in _fresh_reg["ordofix"]["agents"]["worker-ordofix"]
-              and _fresh_reg["ordofix"]["agents"]["worker-ordofix"]["prompted_sid"] is None,
+              and _fresh_reg["ordofix"]["agents"]["worker-ordofix"].get("prompted_sid") is None
+              and _fresh_reg["ordofix"]["agents"]["worker-ordofix"].get("parent") == "planner-ordofix",
               f"rc={_fresh_rc} argv={_fresh_argv} out={_fresh_out.strip()!r} reg={_fresh_reg}")
     finally:
         _uncap(fresh_real)
@@ -3330,7 +3376,7 @@ def selftest() -> int:
                   and "OK   planner.md Procedure: line" in real_proc_text,
                   f"warn={'WARN planner.md Procedure: line' in proc_text} "
                   f"ok={'OK   planner.md Procedure: line' in real_proc_text}")
-            _doc_known = {"opencode-go/deepseek-v4.1-flash", "opencode-go/muse-ember-1.1-free", "opencode-go/subq-savant-1.4-free"}
+            _doc_known = {"opencode-go/deepseek-v4.1-flash", "opencode-go/subq-savant-1.4-free"}
             _doc_known_saved = _set([(spawn, "pi_model_refs", lambda: set(_doc_known))])
             try:
                 rc_list, list_text = _capout(lambda: status_doctor.cmd_doctor(None))
@@ -3338,13 +3384,13 @@ def selftest() -> int:
                 _uncap(_doc_known_saved)
             check("doctor models list (new): accepts ordered models: pins and checks every listed base",
                   rc_list == 0
-                  and "model scout: opencode-go/subq-savant-1.4-free:low, opencode-go/muse-ember-1.1-free:low" in list_text
-                  and "OK   pi --list-models has opencode-go/muse-ember-1.1-free" in list_text
+                  and "model scout: opencode-go/subq-savant-1.4-free:low, opencode-go/deepseek-v4.1-flash:low" in list_text
+                  and "OK   pi --list-models has opencode-go/deepseek-v4.1-flash" in list_text
                   and "OK   pi --list-models has opencode-go/subq-savant-1.4-free" in list_text,
                   f"rc={rc_list}")
             scout_md = agents_copy / "scout.md"
             scout_original = scout_md.read_text()
-            scout_md.write_text(scout_original.replace("opencode-go/muse-ember-1.1-free:low", "badmodel", 1))
+            scout_md.write_text(scout_original.replace("opencode-go/deepseek-v4.1-flash:low", "badmodel", 1))
             rc_badlist, badlist_text = _capout(lambda: status_doctor.cmd_doctor(None))
             scout_md.write_text(scout_original.replace("models:", "model:", 1))
             rc_oldkey, oldkey_text = _capout(lambda: status_doctor.cmd_doctor(None))
@@ -8396,7 +8442,8 @@ def selftest() -> int:
         # (c) reuse of an already-prompted sid: reset, then prompt, then new marker.
         p_setup([_row("planner-pordofix", "w9:pP", "sid-old")],
                 {"pordofix": {"stage": "working", "agents": {"planner-pordofix": {
-                    "role": "planner", "sid": "sid-old", "prompted_sid": "sid-old"}}}})
+                    "role": "planner", "sid": "sid-old", "prompted_sid": "sid-old",
+                    "parent": "foreman-pordofix"}}}})
         pc_rc, pc_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
         pc_start = pstate["starts"][0] if pstate["starts"] else []
         pc_entry = pstate["reg"]["pordofix"]["agents"]["planner-pordofix"]
@@ -8407,6 +8454,7 @@ def selftest() -> int:
               and pc_start[pc_start.index("--profile") + 1] == "planner"
               and pstate["deleted"] == ["sid-old"]
               and pc_entry.get("sid") == "new-sid-1" and pc_entry.get("prompted_sid") == "new-sid-1"
+              and pc_entry.get("parent") == "foreman-pordofix"
               and "reset planner-pordofix -> new session, pane w9:pP" in pc_out,
               f"rc={pc_rc} start={pc_start} prompts={len(p_prompts())} deleted={pstate['deleted']} entry={pc_entry}")
 
@@ -8430,13 +8478,17 @@ def selftest() -> int:
         # (e) spawn-exists reset then dispatch: exactly one start across both.
         p_setup([_row("planner-pordofix", "w9:pP", "sid-old")],
                 {"pordofix": {"stage": "working", "agents": {"planner-pordofix": {
-                    "role": "planner", "sid": "sid-old", "prompted_sid": "sid-old"}}}})
+                    "role": "planner", "sid": "sid-old", "prompted_sid": "sid-old",
+                    "parent": "foreman-pordofix"}}}})
         pe_rc, pe_out = _capout(lambda: spawn.cmd_spawn(argparse.Namespace(
             role="planner", slug="pordofix", dry_run=False, no_scope=None, model=None)))
         pe_entry = dict(pstate["reg"]["pordofix"]["agents"]["planner-pordofix"])
         pe_disp_rc, _pe_disp_out = _capout(lambda: brief_dispatch.cmd_dispatch(argparse.Namespace(role="planner", slug="pordofix")))
         check("persist (e): spawn-exists reset then dispatch does not reset twice (one start total)",
-              pe_rc == 0 and "watcher stub" in pe_out and pe_entry.get("prompted_sid") is None
+              pe_rc == 0 and "watcher stub" in pe_out
+              and pe_entry.get("prompted_sid") is None
+              and pe_entry.get("parent") == "foreman-pordofix"
+              and pstate["reg"]["pordofix"]["agents"]["planner-pordofix"].get("parent") == "foreman-pordofix"
               and pe_disp_rc == 0 and len(pstate["starts"]) == 1 and len(p_prompts()) == 1,
               f"rc={pe_rc} rc2={pe_disp_rc} starts={len(pstate['starts'])} "
               f"prompts={len(p_prompts())} entry={pe_entry}")

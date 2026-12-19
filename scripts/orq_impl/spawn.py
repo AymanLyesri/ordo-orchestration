@@ -333,7 +333,8 @@ def cmd_spawn(args) -> int:
     # Gate-first: pane + ownership before any session/pane creation; the
     # dry-run above stays pane-less on purpose.
     paths.require_pane()
-    check_spawn_ownership(paths.caller_name(), role, slug)
+    caller = paths.caller_name()
+    check_spawn_ownership(caller, role, slug)
 
     _spawn_t0 = time.monotonic()
     parse_model(model)  # validate before any pane exists
@@ -382,14 +383,14 @@ def cmd_spawn(args) -> int:
         # The watcher drops a settle only when a record exists whose stage is
         # not live (`record is not None` in retired_family); spawn writes
         # stage=working so this family is explicitly live, not merely no-record.
-        # A slice (`3dchart-2`) is the same family: its record is the family's,
-        # and its agent lives in that record's agents map under the full name.
-        family = re.sub(r"-\d+$", "", slug)
-
+        # A slice (`3dchart-2`) writes into its own full-slug record when one
+        # exists, else into the stripped family record under the full name.
         def mutate(registry):
+            family = slug if isinstance(registry.get(slug), dict) else re.sub(r"-\d+$", "", slug)
             record = registry.setdefault(family, {"task": "", "created": paths.iso()})
             record["stage"] = "working"
-            record.setdefault("agents", {})[name] = {"role": role, "sid": sid, "prompted_sid": None}
+            record.setdefault("agents", {})[name] = {
+                "role": role, "sid": sid, "prompted_sid": None, "parent": caller}
             if role == "foreman" and getattr(args, "no_scope", None):
                 record["no_scope_reason"] = args.no_scope
                 if slug != family and isinstance(registry.get(slug), dict):
