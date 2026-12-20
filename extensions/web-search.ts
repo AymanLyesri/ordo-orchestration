@@ -327,6 +327,8 @@ export function curlFetch(runner: CurlRunner = runCurl): FetchLike {
 }
 
 const COOLDOWN_MS = 60_000;
+const BLOCK_COOLDOWN_MS = 300_000;
+const SEARCH_BUDGET_MS = 25_000;
 
 type ProviderName = "bing" | "duckduckgo" | "brave";
 type ProviderRequest = { url: string; init: FetchInit & { method: "GET" | "POST"; headers: Record<string, string> } };
@@ -384,28 +386,30 @@ export function resetSearchState(now: () => number = () => Date.now()): void {
 }
 
 // Preferred first, then the fixed order; cooled providers are skipped unless every provider is cooled.
+// When all are cooled, retry only the one whose cooldown ends first (fixed-order tie) to bound a retry to one attempt.
 function attemptOrder(): Provider[] {
 	const preferred = PROVIDERS.find((p) => p.name === preferredProvider);
 	const ordered = preferred ? [preferred, ...PROVIDERS.filter((p) => p !== preferred)] : [...PROVIDERS];
 	const now = clock();
 	const ready = ordered.filter((p) => cooldownUntil[p.name] <= now);
-	return ready.length > 0 ? ready : ordered;
+	if (ready.length > 0) return ready;
+	return [[...PROVIDERS].sort((a, b) => cooldownUntil[a.name] - cooldownUntil[b.name])[0]];
 }
 
-type Attempt = { kind: "success"; results: SearchResult[] } | { kind: "hard"; error: string } | { kind: "empty" };
+type Attempt = { kind: "success"; results: SearchResult[] } | { kind: "hard"; error: string; blocked?: boolean } | { kind: "empty" };
 
-async function attemptProvider(provider: Provider, query: string, maxResults: number, fetchImpl: FetchLike): Promise<Attempt> {
+async function attemptProvider(provider: Provider, query: string, maxResults: number, fetchImpl: FetchLike, signal?: AbortSignal): Promise<Attempt> {
 	try {
 		const { url, init } = provider.request(query);
-		const response = await fetchImpl(url, init);
-		if (!response.ok) return { kind: "hard", error: `search failed (HTTP ${response.status})` };
+		const response = await fetchImpl(url, { ...init, signal });
+		if (!response.ok) return { kind: "hard", error: `search failed (HTTP ${response.status})`, blocked: response.status === 429 };
 		const html = await response.text();
 		const results = provider.parse(html, maxResults);
 		if (results.length > 0) {
 			if (provider.name === "bing" && !relevantToQuery(query, results)) return { kind: "empty" };
 			return { kind: "success", results };
 		}
-		if (isChallengePage(html)) return { kind: "hard", error: "search failed: challenge page" };
+		if (isChallengePage(html)) return { kind: "hard", error: "search failed: challenge page", blocked: true };
 		return { kind: "empty" };
 	} catch (err) {
 		return { kind: "hard", error: `search failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -416,19 +420,38 @@ export async function webSearch(
 	query: string,
 	maxResults: number = DEFAULT_MAX_RESULTS,
 	fetchImpl: FetchLike = curlFetch(),
+	opts: { signal?: AbortSignal; budgetMs?: number } = {},
 ): Promise<SearchOutcome> {
-	let lastError: string | undefined;
-	for (const provider of attemptOrder()) {
-		const attempt = await attemptProvider(provider, query, maxResults, fetchImpl);
-		if (attempt.kind === "success") {
-			preferredProvider = provider.name;
-			cooldownUntil[provider.name] = 0;
-			return { results: attempt.results };
+	const controller = new AbortController();
+	let timedOut = false;
+	const onAbort = () => controller.abort();
+	if (opts.signal?.aborted) controller.abort();
+	else opts.signal?.addEventListener("abort", onAbort, { once: true });
+	const timer = setTimeout(() => {
+		if (controller.signal.aborted) return;
+		timedOut = true;
+		controller.abort();
+	}, opts.budgetMs ?? SEARCH_BUDGET_MS);
+	const failures: string[] = [];
+	try {
+		for (const provider of attemptOrder()) {
+			if (controller.signal.aborted) break;
+			const attempt = await attemptProvider(provider, query, maxResults, fetchImpl, controller.signal);
+			if (controller.signal.aborted) break;
+			if (attempt.kind === "success") {
+				preferredProvider = provider.name;
+				cooldownUntil[provider.name] = 0;
+				return { results: attempt.results };
+			}
+			cooldownUntil[provider.name] = clock() + (attempt.kind === "hard" && attempt.blocked ? BLOCK_COOLDOWN_MS : COOLDOWN_MS);
+			if (attempt.kind === "hard") failures.push(`${provider.name}: ${attempt.error}`);
 		}
-		cooldownUntil[provider.name] = clock() + COOLDOWN_MS;
-		if (attempt.kind === "hard") lastError = attempt.error;
+		if (controller.signal.aborted) return { results: [], error: timedOut ? "search failed: timeout" : "search failed: aborted" };
+		return failures.length > 0 ? { results: [], error: failures.join("; ") } : { results: [] };
+	} finally {
+		clearTimeout(timer);
+		opts.signal?.removeEventListener("abort", onAbort);
 	}
-	return lastError ? { results: [], error: lastError } : { results: [] };
 }
 
 type PiLike = { registerTool: (def: any) => void };
@@ -449,8 +472,7 @@ export default function webSearchExtension(pi: PiLike, fetchImpl: FetchLike = cu
 			const query = typeof params?.query === "string" ? params.query : "";
 			if (err) return result(err, { query, results: [] }, true);
 			const maxResults = params.maxResults ?? DEFAULT_MAX_RESULTS;
-			const withSignal: FetchLike = (input, init) => fetchImpl(input, { ...init, signal: signal as AbortSignal | undefined });
-			const outcome = await webSearch(query, maxResults, withSignal);
+			const outcome = await webSearch(query, maxResults, fetchImpl, { signal: signal as AbortSignal | undefined });
 			if (outcome.error) return result(`Error: ${outcome.error}`, { query, results: [] }, true);
 			if (outcome.results.length === 0) return result(`No results found for "${query}"`, { query, results: [] });
 			return result(formatResults(outcome.results), { query, results: outcome.results });

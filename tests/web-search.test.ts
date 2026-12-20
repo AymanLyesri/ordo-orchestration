@@ -243,9 +243,9 @@ describe("webSearch direct", () => {
 		expect(calls[2].init.method).toBe("GET");
 		expect(ok).toEqual({ results: [EXPECTED[0], EXPECTED[1]] });
 		const httpErr = await webSearch("q", 5, (async () => ({ ok: false, status: 429, text: async () => "" })) as any);
-		expect(httpErr).toEqual({ results: [], error: "search failed (HTTP 429)" });
+		expect(httpErr).toEqual({ results: [], error: "brave: search failed (HTTP 429)" });
 		const thrown = await webSearch("q", 5, (async () => { throw new Error("boom"); }) as any);
-		expect(thrown).toEqual({ results: [], error: "search failed: boom" });
+		expect(thrown).toEqual({ results: [], error: "bing: search failed: boom" });
 	});
 });
 
@@ -295,27 +295,47 @@ describe("curl request path", () => {
 
 	test("HTTP non-2xx status => search failed (HTTP n)", async () => {
 		const { runner } = fakeRunner({ stdout: "blocked\n__HTTP_STATUS__:429" });
-		expect(await webSearch("q", 5, curlFetch(runner))).toEqual({ results: [], error: "search failed (HTTP 429)" });
+		expect(await webSearch("q", 5, curlFetch(runner))).toEqual({
+			results: [],
+			error: "bing: search failed (HTTP 429); duckduckgo: search failed (HTTP 429); brave: search failed (HTTP 429)",
+		});
 	});
 
 	test("curl non-zero exit => search failed: stderr", async () => {
 		const { runner } = fakeRunner({ stderr: "curl: (6) Could not resolve host: example", exitCode: 6 });
-		expect(await webSearch("q", 5, curlFetch(runner))).toEqual({ results: [], error: "search failed: curl: (6) Could not resolve host: example" });
+		expect(await webSearch("q", 5, curlFetch(runner))).toEqual({
+			results: [],
+			error: "bing: search failed: curl: (6) Could not resolve host: example; duckduckgo: search failed: curl: (6) Could not resolve host: example; brave: search failed: curl: (6) Could not resolve host: example",
+		});
 	});
 
 	test("runner throws (curl missing) => search failed: message", async () => {
 		const { runner } = fakeRunner(new Error('Executable not found in $PATH: "curl"'));
-		expect(await webSearch("q", 5, curlFetch(runner))).toEqual({ results: [], error: 'search failed: Executable not found in $PATH: "curl"' });
+		expect(await webSearch("q", 5, curlFetch(runner))).toEqual({
+			results: [],
+			error: 'bing: search failed: Executable not found in $PATH: "curl"; duckduckgo: search failed: Executable not found in $PATH: "curl"; brave: search failed: Executable not found in $PATH: "curl"',
+		});
 	});
 
 	test("execute propagates the abort signal to the curl runner", async () => {
-		const { calls, runner } = fakeRunner({ stdout: `${FIXTURE}\n__HTTP_STATUS__:200` });
+		const calls: RunnerCall[] = [];
+		const runner = async (args: string[], signal?: AbortSignal) => {
+			calls.push({ args, signal });
+			return new Promise<never>((_resolve, reject) => {
+				if (signal?.aborted) return reject(new Error("aborted"));
+				signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+			});
+		};
 		let toolDef: any;
 		webSearchExtension({ registerTool: (def: any) => { toolDef = def; } } as any, curlFetch(runner));
 		const controller = new AbortController();
-		const r = await toolDef.execute("call-1", { query: "signal" }, controller.signal, undefined, {});
-		expect(r.isError).toBeUndefined();
-		expect(calls[0].signal).toBe(controller.signal);
+		const pending = toolDef.execute("call-1", { query: "signal" }, controller.signal, undefined, {});
+		controller.abort();
+		const r = await pending;
+		expect(r.isError).toBe(true);
+		expect(text(r)).toBe("Error: search failed: aborted");
+		expect(calls.length).toBe(1);
+		expect(calls[0].signal).toBeInstanceOf(AbortSignal);
 	});
 });
 
@@ -339,7 +359,8 @@ describe("execute success", () => {
 		expect(h.calls[2].init.method).toBe("GET");
 		for (const call of h.calls) {
 			expect(call.init.headers["User-Agent"]).toContain("Mozilla/5.0");
-			expect(call.init.signal).toBe(controller.signal);
+			expect(call.init.signal).toBeInstanceOf(AbortSignal);
+			expect(call.init.signal.aborted).toBe(false);
 		}
 	});
 	test("maxResults default 5 and explicit cap", async () => {
@@ -366,14 +387,14 @@ describe("execute errors", () => {
 		const h = makeHarness({ ok: false, status: 503, text: async () => "" });
 		const r = await h.run({ query: "q" });
 		expect(r.isError).toBe(true);
-		expect(text(r)).toBe("Error: search failed (HTTP 503)");
+		expect(text(r)).toBe("Error: bing: search failed (HTTP 503); duckduckgo: search failed (HTTP 503); brave: search failed (HTTP 503)");
 		expect(r.details).toEqual({ query: "q", results: [] });
 	});
 	test("thrown/network error => isError with message", async () => {
 		const h = makeHarness(new Error("network down"));
 		const r = await h.run({ query: "q" });
 		expect(r.isError).toBe(true);
-		expect(text(r)).toBe("Error: search failed: network down");
+		expect(text(r)).toBe("Error: bing: search failed: network down; duckduckgo: search failed: network down; brave: search failed: network down");
 		expect(r.details).toEqual({ query: "q", results: [] });
 	});
 });
@@ -449,6 +470,45 @@ describe("provider chain", () => {
 		expect(out.results).toEqual(EXPECTED);
 	});
 
+	test("all-cooled retries only the earliest-cooling provider", async () => {
+		clock = 0;
+		const h = chainFetch(() => ({ status: 503 }));
+		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({
+			results: [],
+			error: "bing: search failed (HTTP 503); duckduckgo: search failed (HTTP 503); brave: search failed (HTTP 503)",
+		});
+		expect(h.providers()).toEqual(["bing", "duckduckgo", "brave"]);
+		h.calls.length = 0;
+		clock = 1_000;
+		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "bing: search failed (HTTP 503)" });
+		expect(h.providers()).toEqual(["bing"]);
+	});
+
+	test("all-cooled retry picks the strictly earliest cooldown", async () => {
+		clock = 0;
+		let phase = 1;
+		const h = chainFetch((provider) => {
+			if (phase === 1) {
+				if (provider === "bing") return { status: 429 };
+				if (provider === "duckduckgo") return { status: 500 };
+				return { body: FIXTURE };
+			}
+			return { status: 500 };
+		});
+		expect((await webSearch("q", 5, h.fetchImpl)).results).toEqual(EXPECTED);
+		expect(h.providers()).toEqual(["bing", "duckduckgo", "brave"]);
+		// bing cools 300 s, duckduckgo 60 s, brave 70 s (failed at clock 10 s).
+		h.calls.length = 0;
+		phase = 2;
+		clock = 10_000;
+		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "brave: search failed (HTTP 500)" });
+		expect(h.providers()).toEqual(["brave"]);
+		h.calls.length = 0;
+		clock = 20_000;
+		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "duckduckgo: search failed (HTTP 500)" });
+		expect(h.providers()).toEqual(["duckduckgo"]);
+	});
+
 	test("the last provider with results is preferred first on the next search", async () => {
 		const h = chainFetch((provider) => ({ body: provider === "duckduckgo" ? DDG_FIXTURE : "<html>empty</html>" }));
 		expect((await webSearch("q", 5, h.fetchImpl)).results.length).toBe(2);
@@ -468,29 +528,110 @@ describe("provider chain", () => {
 		});
 		expect((await webSearch("q", 5, h.fetchImpl)).results.length).toBe(2);
 		clock = 30_000;
-		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "search failed (HTTP 500)" });
+		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "duckduckgo: search failed (HTTP 500); brave: search failed (HTTP 500)" });
 		clock = 61_000;
 		expect((await webSearch("q", 5, h.fetchImpl)).results.length).toBe(2);
 		expect(h.providers()).toEqual(["bing", "duckduckgo", "duckduckgo", "brave", "bing"]);
 	});
 
-	test("when every provider is in cooldown the ordered chain is still tried", async () => {
-		const h = chainFetch(() => ({ status: 503 }));
-		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "search failed (HTTP 503)" });
-		expect(h.providers()).toEqual(["bing", "duckduckgo", "brave"]);
+	test("429/challenge cooldown outlasts generic failures", async () => {
+		clock = 0;
+		const h = chainFetch((_provider, call) => {
+			if (call === 1) return { status: 500 };
+			if (call === 2) return { status: 429 };
+			if (call === 3) return { body: '<html><body>Verify you are human <div class="captcha"></div></body></html>' };
+			if (call === 4) return { status: 500 };
+			return { body: FIXTURE };
+		});
+		await webSearch("q", 5, h.fetchImpl);
 		h.calls.length = 0;
-		clock += 1_000;
-		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "search failed (HTTP 503)" });
-		expect(h.providers()).toEqual(["bing", "duckduckgo", "brave"]);
+		clock = 61_000;
+		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "bing: search failed (HTTP 500)" });
+		expect(h.providers()).toEqual(["bing"]);
 	});
 
-	test("all failed: last hard error wins, all clean-empty has no error", async () => {
+	test("final error attributes each failing provider", async () => {
+		const h = chainFetch((provider) => {
+			if (provider === "bing") return { status: 500 };
+			if (provider === "duckduckgo") return { body: "<html>Verify you are human</html>" };
+			return { status: 429 };
+		});
+		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({
+			results: [],
+			error: "bing: search failed (HTTP 500); duckduckgo: search failed: challenge page; brave: search failed (HTTP 429)",
+		});
+	});
+
+	test("search aborts when total budget expires", async () => {
+		const calls: FetchCall[] = [];
+		const fetchImpl = (url: string, init?: any) => {
+			calls.push({ url, init });
+			return new Promise((_resolve, reject) => {
+				const signal = init?.signal as AbortSignal | undefined;
+				if (signal?.aborted) return reject(new Error("aborted"));
+				signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+			});
+		};
+		const out = await webSearch("q", 5, fetchImpl as any, { budgetMs: 10 });
+		expect(out).toEqual({ results: [], error: "search failed: timeout" });
+		expect(calls.length).toBe(1);
+	}, 1000);
+
+	test("search aborts when the caller signal aborts", async () => {
+		const calls: FetchCall[] = [];
+		const fetchImpl = (url: string, init?: any) => {
+			calls.push({ url, init });
+			return new Promise((_resolve, reject) => {
+				const signal = init?.signal as AbortSignal | undefined;
+				if (signal?.aborted) return reject(new Error("aborted"));
+				signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+			});
+		};
+		const controller = new AbortController();
+		const pending = webSearch("q", 5, fetchImpl as any, { signal: controller.signal });
+		controller.abort();
+		expect(await pending).toEqual({ results: [], error: "search failed: aborted" });
+		expect(calls.length).toBe(1);
+	});
+
+	test("caller abort before budget expiry reports aborted, not timeout", async () => {
+		const calls: FetchCall[] = [];
+		const fetchImpl = (url: string, init?: any) => {
+			calls.push({ url, init });
+			return new Promise((_resolve, reject) => {
+				const signal = init?.signal as AbortSignal | undefined;
+				signal?.addEventListener("abort", () => setTimeout(() => reject(new Error("aborted")), 25), { once: true });
+			});
+		};
+		const controller = new AbortController();
+		const pending = webSearch("q", 5, fetchImpl as any, { signal: controller.signal, budgetMs: 5 });
+		controller.abort();
+		expect(await pending).toEqual({ results: [], error: "search failed: aborted" });
+		expect(calls.length).toBe(1);
+	});
+
+	test("pre-aborted caller signal makes zero fetches", async () => {
+		const h = chainFetch(() => ({ body: FIXTURE }));
+		expect(await webSearch("q", 5, h.fetchImpl, { signal: AbortSignal.abort() })).toEqual({ results: [], error: "search failed: aborted" });
+		expect(h.calls).toEqual([]);
+	});
+
+	test("caller abort after a resolved search leaves the success result intact", async () => {
+		const h = chainFetch((provider) => ({ body: provider === "brave" ? FIXTURE : "<html>empty</html>" }));
+		const controller = new AbortController();
+		const out = await webSearch("q", 5, h.fetchImpl, { signal: controller.signal });
+		expect(out.results).toEqual(EXPECTED);
+		controller.abort();
+		expect(out.results).toEqual(EXPECTED);
+	});
+
+	test("all failed: every hard error is attributed, all clean-empty has no error", async () => {
 		const lastHard = chainFetch((provider) => (provider === "brave" ? { status: 429 } : { body: "<html>empty</html>" }));
-		expect(await webSearch("q", 5, lastHard.fetchImpl)).toEqual({ results: [], error: "search failed (HTTP 429)" });
+		expect(await webSearch("q", 5, lastHard.fetchImpl)).toEqual({ results: [], error: "brave: search failed (HTTP 429)" });
 
 		resetSearchState(() => clock);
 		const mixed = chainFetch((provider) => (provider === "bing" ? { status: 500 } : { body: "<html>empty</html>" }));
-		expect(await webSearch("q", 5, mixed.fetchImpl)).toEqual({ results: [], error: "search failed (HTTP 500)" });
+		expect(await webSearch("q", 5, mixed.fetchImpl)).toEqual({ results: [], error: "bing: search failed (HTTP 500)" });
 
 		resetSearchState(() => clock);
 		const empty = chainFetch(() => ({ body: "<html>empty</html>" }));
@@ -498,14 +639,17 @@ describe("provider chain", () => {
 
 		resetSearchState(() => clock);
 		const thrown = chainFetch(() => new Error("boom"));
-		expect(await webSearch("q", 5, thrown.fetchImpl)).toEqual({ results: [], error: "search failed: boom" });
+		expect(await webSearch("q", 5, thrown.fetchImpl)).toEqual({
+			results: [],
+			error: "bing: search failed: boom; duckduckgo: search failed: boom; brave: search failed: boom",
+		});
 	});
 
 	test("a captcha/challenge page is a hard failure and triggers failover", async () => {
 		const h = chainFetch((provider) => ({
 			body: provider === "bing" ? '<html><body>Verify you are human <div class="captcha"></div></body></html>' : "<html>empty</html>",
 		}));
-		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "search failed: challenge page" });
+		expect(await webSearch("q", 5, h.fetchImpl)).toEqual({ results: [], error: "bing: search failed: challenge page" });
 		expect(h.providers()).toEqual(["bing", "duckduckgo", "brave"]);
 	});
 

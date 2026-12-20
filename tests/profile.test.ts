@@ -94,7 +94,7 @@ const listOf = (line: string) => line.replace(/^[^:]+:\s*/, "").split(",").map((
 
 // The single source of truth this slice ships: explicit per-role tools.
 const EXPECTED_TOOLS: Record<string, string[]> = {
-	angel: ["read", "bash", "edit", "write", "question"],
+	angel: ["read", "bash", "edit", "write", "question", "web-search"],
 	foreman: ["read", "bash", "write", "grep", "find", "ls"],
 	planner: ["read", "bash", "write", "grep", "find", "ls"],
 	researcher: ["read", "bash", "write", "grep", "find", "ls", "web-search"],
@@ -531,14 +531,18 @@ describe("(h) duplicate profile extension in one load", () => {
 });
 
 describe("(f) real profiles", () => {
-	test("every role declares tools matching the map; only researcher has web-search", () => {
+	test("every role declares tools matching the map; researcher and angel have web-search", () => {
 		for (const role of ROLES) {
 			const line = frontmatterLine(role, "tools");
 			expect(line).toBeTruthy();
 			const declared = listOf(line!);
 			expect(declared).toEqual(EXPECTED_TOOLS[role]);
-			expect(declared.includes("web-search")).toBe(role === "researcher");
+			expect(declared.includes("web-search")).toBe(role === "researcher" || role === "angel");
 		}
+	});
+	test("angel.md stays under the 4 KB file budget", () => {
+		const text = readFileSync(join(resolveAgentsDir()!, "angel.md"), "utf8");
+		expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(4096);
 	});
 	test("every role declares skills: ponytail", () => {
 		for (const role of ROLES) expect(frontmatterLine(role, "skills")).toBe("skills: ponytail");
