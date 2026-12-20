@@ -44,10 +44,16 @@ function isEscapeKey(data: string): boolean {
 
 export function isCtrlSpaceKey(data: string): boolean {
 	if (data === "\x00") return true;
-	// Kitty CSI-u ctrl+space: codepoint 32, mod param 5 (ctrl=4 + 1), optional event type.
-	if (/^\x1b\[32(?::\d*)?(?::\d+)?;5(?::[123])?u$/.test(data)) return true;
+	// Kitty CSI-u ctrl+space: codepoint 32, mod param 5 (ctrl=4 + 1), no event type or :1 press only
+	// (repeat :2 and release :3 would otherwise toggle twice on Kitty-protocol terminals).
+	if (/^\x1b\[32(?::\d+)?(?::\d+)?;5(?::1)?u$/.test(data)) return true;
 	// modifyOtherKeys ctrl+space: CSI 27 ; mod 5 ; codepoint 32 ~.
 	return /^\x1b\[27;5;32~$/.test(data);
+}
+
+// Kitty CSI-u ctrl+space repeat (:2) or release (:3): consumed but never toggles.
+function isCtrlSpaceRepeatOrRelease(data: string): boolean {
+	return /^\x1b\[32(?::\d+)?(?::\d+)?;5(?::[23])u$/.test(data);
 }
 
 // dB scaling so normal speech lands mid-range instead of near-zero.
@@ -805,6 +811,7 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 			}
 			return { consume: true };
 		}
+		if (isCtrlSpaceRepeatOrRelease(data)) return { consume: true };
 		if (isEscapeKey(data)) {
 			if (mode === "recording") {
 				cancelRecording();

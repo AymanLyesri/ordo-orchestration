@@ -320,6 +320,8 @@ describe("ctrl+space key detection", () => {
 		expect(isCtrlSpaceKey("\x00")).toBe(true);
 		expect(isCtrlSpaceKey("\x1b[32;5u")).toBe(true);
 		expect(isCtrlSpaceKey("\x1b[32;5:1u")).toBe(true);
+		expect(isCtrlSpaceKey("\x1b[32:32;5u")).toBe(true);
+		expect(isCtrlSpaceKey("\x1b[32:32:32;5:1u")).toBe(true);
 		expect(isCtrlSpaceKey("\x1b[27;5;32~")).toBe(true);
 	});
 
@@ -328,6 +330,15 @@ describe("ctrl+space key detection", () => {
 		expect(isCtrlSpaceKey(" ")).toBe(false);
 		expect(isCtrlSpaceKey("\x1b[32;2u")).toBe(false);
 		expect(isCtrlSpaceKey("\x1b[32;6u")).toBe(false);
+	});
+
+	test("rejects Kitty repeat and release events", () => {
+		expect(isCtrlSpaceKey("\x1b[32;5:2u")).toBe(false);
+		expect(isCtrlSpaceKey("\x1b[32;5:3u")).toBe(false);
+	});
+
+	test("rejects malformed Kitty ctrl+space forms", () => {
+		expect(isCtrlSpaceKey("\x1b[32:;5u")).toBe(false);
 	});
 });
 
@@ -590,6 +601,40 @@ describe("extension wiring", () => {
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
 			clock += 1000;
 			expect(h.input("\x1b[32;5:1u")).toEqual({ consume: true });
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.renderWidget()).toEqual(["✓ inserted 11 chars: hello world"]);
+			expect(h.editorText()).toBe("prefix hello world");
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("Kitty ctrl+space release does not stop recording; later press+release stops and inserts", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			await h.start();
+			expect(h.input("\x1b[32;5:3u")).toEqual({ consume: true });
+			expect(h.widgets.size).toBe(0);
+			expect(h.editorText()).toBe("prefix");
+			expect(h.input("\x1b[32;5u")).toEqual({ consume: true });
+			expect(h.renderWidget()[0]).toContain("● REC 0:00  ctrl+space stop · Esc cancel");
+			expect(h.input("\x1b[32;5:3u")).toEqual({ consume: true });
+			expect(h.renderWidget()[0]).toContain("● REC 0:00  ctrl+space stop · Esc cancel");
+			expect(h.editorText()).toBe("prefix");
+			expect(h.input("\x1b[32;5:2u")).toEqual({ consume: true });
+			expect(h.renderWidget()[0]).toContain("● REC 0:00  ctrl+space stop · Esc cancel");
+			expect(h.editorText()).toBe("prefix");
+			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
+			clock += 1000;
+			expect(h.input("\x1b[32;5u")).toEqual({ consume: true });
+			expect(h.input("\x1b[32;5:3u")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.renderWidget()).toEqual(["✓ inserted 11 chars: hello world"]);
 			expect(h.editorText()).toBe("prefix hello world");
