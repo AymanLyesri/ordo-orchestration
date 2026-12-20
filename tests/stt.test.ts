@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sttExtension, {
 	appendTranscript,
+	chooseCommitCut,
+	COMMIT_CHUNKS,
+	COMMIT_TAIL_CHUNKS,
 	DOUBLE_MS,
+	FINAL_TIMEOUT_MS,
 	makeWav,
 	nextEscState,
 	pcmRms,
@@ -51,6 +55,7 @@ function makeHarness(opts: HarnessOpts = {}) {
 	let editorFactory: any;
 	let editor: FakeCustomEditor | undefined;
 	const statuses: Record<string, string | undefined> = {};
+	const statusHistory: Array<[string, string | undefined]> = [];
 	const widgets = new Map<string, any>();
 	let widgetOptions: any;
 	let editorText = opts.text ?? "";
@@ -69,6 +74,7 @@ function makeHarness(opts: HarnessOpts = {}) {
 			getEditorComponent: () => editorFactory,
 			setStatus: (k: string, v: string | undefined) => {
 				statuses[k] = v;
+				statusHistory.push([k, v]);
 			},
 			setWidget: (k: string, f: any, o?: any) => {
 				if (f === undefined) {
@@ -85,11 +91,35 @@ function makeHarness(opts: HarnessOpts = {}) {
 			},
 		},
 	};
+	let simNow = 0;
+	let nextTimerId = 1;
+	const timers: Array<{ id: number; fn: () => void; at: number; cleared: boolean; fired: boolean }> = [];
+	const setTimer = (fn: () => void, ms: number) => {
+		const timer = { id: nextTimerId++, fn, at: simNow + ms, cleared: false, fired: false };
+		timers.push(timer);
+		return timer;
+	};
+	const clearTimer = (timer: any) => {
+		if (timer) timer.cleared = true;
+	};
+	const advanceTimers = (ms: number) => {
+		simNow += ms;
+		for (;;) {
+			const due = timers
+				.filter((t) => !t.cleared && !t.fired && t.at <= simNow)
+				.sort((a, b) => a.at - b.at || a.id - b.id)[0];
+			if (!due) break;
+			due.fired = true;
+			due.fn();
+		}
+	};
 	sttExtension(pi, {
 		CustomEditor: FakeCustomEditor,
 		env: opts.env ?? { PATH: "" },
 		now: opts.now,
 		spawn: opts.spawn,
+		setTimer,
+		clearTimer,
 	});
 	const start = async () => {
 		await handlers.session_start({}, ctx);
@@ -106,6 +136,8 @@ function makeHarness(opts: HarnessOpts = {}) {
 		editor: () => editor!,
 		tui,
 		statuses,
+		statusHistory,
+		advanceTimers,
 		widgets,
 		widgetOptions: () => widgetOptions,
 		renderWidget,
@@ -168,6 +200,104 @@ while True:
 		"fake-whisper-delayed",
 		`#!/bin/sh\nsleep 0.25\necho "delayed words"\n`,
 	);
+	const marker = join(dir, "stream.marker");
+	const captureStream = write(
+		"fake-parec-stream",
+		`#!/usr/bin/env python3
+import os, struct, sys, time, signal
+MARKER = ${JSON.stringify(marker)}
+def term(*a):
+    try:
+        open(MARKER, "w").close()
+    except Exception:
+        pass
+    sys.exit(0)
+signal.signal(signal.SIGTERM, term)
+chunk = struct.pack("<1600h", *([2000] * 1600))
+while True:
+    sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+    time.sleep(0.1)
+`,
+	);
+	const captureBurst = write(
+		"fake-parec-burst",
+		`#!/usr/bin/env python3
+import struct, sys, time, signal
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+sys.stdout.buffer.write(struct.pack("<1600h", *([2000] * 1600)) * 50)
+sys.stdout.buffer.flush()
+while True:
+    time.sleep(0.1)
+`,
+	);
+	const regrowTrigger = join(dir, "regrow.trigger");
+	const captureRegrow = write(
+		"fake-parec-regrow",
+		`#!/usr/bin/env python3
+import os, struct, sys, time, signal
+TRIGGER = ${JSON.stringify(regrowTrigger)}
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+chunk = struct.pack("<1600h", *([2000] * 1600))
+out = sys.stdout.buffer
+for _ in range(50):
+    out.write(chunk)
+    out.flush()
+while not os.path.exists(TRIGGER):
+    time.sleep(0.05)
+for _ in range(40):
+    out.write(chunk)
+    out.flush()
+while True:
+    time.sleep(0.1)
+`,
+	);
+	const whisperMarker = write(
+		"fake-whisper-marker",
+		`#!/bin/sh
+if [ -f ${JSON.stringify(marker)} ]; then
+  echo "clean final words"
+else
+  echo "rough words"
+fi
+`,
+	);
+	const whisperChunks = write(
+		"fake-whisper-chunks",
+		`#!/bin/sh
+bytes=$(wc -c < "$4")
+echo "w$(( (bytes - 44) / 3200 ))"
+`,
+	);
+	const whisperSized = write(
+		"fake-whisper-sized",
+		`#!/bin/sh
+bytes=$(wc -c < "$4")
+echo "part$(( (bytes - 44) / 3200 ))"
+`,
+	);
+	const whisperMarkerDelayed = write(
+		"fake-whisper-marker-delayed",
+		`#!/bin/sh
+if [ -f ${JSON.stringify(marker)} ]; then
+  sleep 0.25
+  echo "clean final words"
+else
+  echo "rough words"
+fi
+`,
+	);
+	const whisperFailOnMarker = write(
+		"fake-whisper-fail-marker",
+		`#!/bin/sh
+if [ -f ${JSON.stringify(marker)} ]; then
+  echo "final doomed" >&2
+  exit 4
+else
+  echo "rough words"
+fi
+`,
+	);
 	const model = join(dir, "fake-model.bin");
 	writeFileSync(model, "model");
 	const cleanup = () => rmSync(dir, { recursive: true, force: true });
@@ -181,6 +311,15 @@ while True:
 		whisperEmpty,
 		whisperSlow,
 		whisperDelayed,
+		captureStream,
+		captureBurst,
+		captureRegrow,
+		regrowTrigger,
+		whisperMarker,
+		whisperChunks,
+		whisperSized,
+		whisperMarkerDelayed,
+		whisperFailOnMarker,
 		model,
 		cleanup,
 	};
@@ -419,6 +558,8 @@ describe("extension wiring", () => {
 			expect(h.widgets.size).toBe(0);
 			ed.autocomplete = false;
 			ed.handleInput("\x1b");
+			expect(ed.superCalls).toEqual(["\x1b"]);
+			h.advanceTimers(DOUBLE_MS);
 			expect(ed.superCalls).toEqual(["\x1b", "\x1b"]);
 			expect(h.widgets.size).toBe(0);
 			h.shutdown();
@@ -441,6 +582,8 @@ describe("extension wiring", () => {
 			expect(h.widgets.size).toBe(0);
 			ed.autocomplete = false;
 			ed.handleInput("\x1b[27u");
+			expect(ed.superCalls).toEqual(["\x1b[27u", "\x1b[27;3u"]);
+			h.advanceTimers(DOUBLE_MS);
 			expect(ed.superCalls).toEqual(["\x1b[27u", "\x1b[27;3u", "\x1b[27u"]);
 			expect(h.widgets.size).toBe(0);
 			h.shutdown();
@@ -460,11 +603,11 @@ describe("extension wiring", () => {
 		try {
 			const ed = await h.start();
 			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual(["\x1b"]);
+			expect(ed.superCalls).toEqual([]);
 			clock += 200;
 			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual(["\x1b"]);
-			expect(h.statuses["ordo-stt"]).toContain("● REC");
+			expect(ed.superCalls).toEqual([]);
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			expect(h.widgetOptions()).toEqual({ placement: "belowEditor" });
 			expect(h.renderWidget()[0]).toContain("● REC 0:00  Esc to stop");
 			expect(h.tui.renders).toBeGreaterThan(0);
@@ -473,7 +616,7 @@ describe("extension wiring", () => {
 			ed.handleInput("\x1b");
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.renderWidget()).toEqual(["✓ inserted 11 chars: hello world"]);
-			expect(h.statuses["ordo-stt"]).toContain("✓");
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			expect(h.editorText()).toBe("prefix hello world");
 			expect(h.editorText()).not.toContain("submit");
 		} finally {
@@ -493,11 +636,11 @@ describe("extension wiring", () => {
 		try {
 			const ed = await h.start();
 			ed.handleInput("\x1b[27u");
-			expect(ed.superCalls).toEqual(["\x1b[27u"]);
+			expect(ed.superCalls).toEqual([]);
 			clock += 200;
 			ed.handleInput("\x1b[27u");
-			expect(ed.superCalls).toEqual(["\x1b[27u"]);
-			expect(h.statuses["ordo-stt"]).toContain("● REC");
+			expect(ed.superCalls).toEqual([]);
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			expect(h.widgetOptions()).toEqual({ placement: "belowEditor" });
 			expect(h.renderWidget()[0]).toContain("● REC 0:00  Esc to stop");
 			expect(h.tui.renders).toBeGreaterThan(0);
@@ -506,7 +649,7 @@ describe("extension wiring", () => {
 			ed.handleInput("\x1b[27u");
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.renderWidget()).toEqual(["✓ inserted 11 chars: hello world"]);
-			expect(h.statuses["ordo-stt"]).toContain("✓");
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			expect(h.editorText()).toBe("prefix hello world");
 		} finally {
 			h.shutdown();
@@ -531,17 +674,13 @@ describe("extension wiring", () => {
 			expect(h.widgets.size).toBe(0);
 			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			ed.handleInput("\x1b[27u");
-			expect(ed.superCalls).toEqual([
-				"\x1b[27;3u",
-				"\x1b[27;3u",
-				"\x1b[27;1:3u",
-				"\x1b[27;1:3u",
-				"\x1b[27u",
-			]);
+			expect(ed.superCalls).toEqual(["\x1b[27;3u", "\x1b[27;3u", "\x1b[27;1:3u", "\x1b[27;1:3u"]);
 			expect(h.widgets.size).toBe(0);
 			ed.handleInput("\x1b[27u");
+			expect(ed.superCalls).toEqual(["\x1b[27;3u", "\x1b[27;3u", "\x1b[27;1:3u", "\x1b[27;1:3u"]);
 			expect(h.widgets.size).toBe(1);
-			expect(h.statuses["ordo-stt"]).toContain("● REC");
+			expect(h.renderWidget()[0]).toContain("● REC");
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
 		} finally {
 			h.shutdown();
 			t.cleanup();
@@ -563,8 +702,13 @@ describe("extension wiring", () => {
 		try {
 			const ed = await h.start();
 			ed.handleInput("\x1b");
+			expect(ed.superCalls).toEqual([]);
 			clock += 351;
+			h.advanceTimers(351);
+			expect(ed.superCalls).toEqual(["\x1b"]);
 			ed.handleInput("\x1b");
+			expect(ed.superCalls).toEqual(["\x1b"]);
+			h.advanceTimers(DOUBLE_MS);
 			expect(ed.superCalls).toEqual(["\x1b", "\x1b"]);
 			expect(h.widgets.size).toBe(0);
 			// second Esc within 350ms of the previous arms then starts? no: previous was forwarded
@@ -608,9 +752,7 @@ describe("extension wiring", () => {
 			const e1 = await captureCase.start();
 			e1.handleInput("\x1b");
 			e1.handleInput("\x1b");
-			expect(captureCase.statuses["ordo-stt"]).toBe(
-				`✗ stt: capture command not found: ${join(t.dir, "missing-parec")}`,
-			);
+			expect(captureCase.statuses["ordo-stt"]).toBeUndefined();
 			expect(captureCase.renderWidget()).toEqual([
 				`✗ stt: capture command not found: ${join(t.dir, "missing-parec")}`,
 			]);
@@ -628,9 +770,10 @@ describe("extension wiring", () => {
 			const e2 = await binCase.start();
 			e2.handleInput("\x1b");
 			e2.handleInput("\x1b");
-			expect(binCase.statuses["ordo-stt"]).toBe(
+			expect(binCase.statuses["ordo-stt"]).toBeUndefined();
+			expect(binCase.renderWidget()).toEqual([
 				`✗ stt: missing whisper-cli at ${join(t.dir, "missing-whisper")}`,
-			);
+			]);
 			binCase.shutdown();
 
 			const modelCase = makeHarness({
@@ -645,9 +788,10 @@ describe("extension wiring", () => {
 			const e3 = await modelCase.start();
 			e3.handleInput("\x1b");
 			e3.handleInput("\x1b");
-			expect(modelCase.statuses["ordo-stt"]).toBe(
+			expect(modelCase.statuses["ordo-stt"]).toBeUndefined();
+			expect(modelCase.renderWidget()).toEqual([
 				`✗ stt: missing model at ${join(t.dir, "missing-model.bin")}`,
-			);
+			]);
 			modelCase.shutdown();
 		} finally {
 			t.cleanup();
@@ -672,8 +816,8 @@ describe("extension wiring", () => {
 			ed.handleInput("\x1b");
 			expect(h.renderWidget()[0]).toContain("● REC");
 			ed.handleInput("\x1b");
-			await waitFor(() => (h.statuses["ordo-stt"] ?? "").startsWith("✗"), "error state");
-			expect(h.statuses["ordo-stt"]).toBe("✗ stt: no audio captured");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			expect(h.renderWidget()).toEqual(["✗ stt: no audio captured"]);
 			expect(h.editorText()).toBe("");
 		} finally {
@@ -700,8 +844,9 @@ describe("extension wiring", () => {
 			ed.handleInput("\x1b");
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
 			ed.handleInput("\x1b");
-			await waitFor(() => (h.statuses["ordo-stt"] ?? "").startsWith("✗"), "error state");
-			expect(h.statuses["ordo-stt"]).toBe("✗ stt: whisper-cli exited 3: model load failed");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
+			expect(h.renderWidget()).toEqual(["✗ stt: whisper-cli exited 3: model load failed"]);
 			expect(h.editorText()).toBe("");
 		} finally {
 			h.shutdown();
@@ -839,6 +984,752 @@ echo "ok"
 			expect(seen.length).toBe(44 + expectedPcm.length);
 			expect(seen.toString("ascii", 0, 4)).toBe("RIFF");
 			expect(seen.subarray(44).equals(expectedPcm)).toBe(true);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("recording shows live partial in editor before Esc and refines without duplication", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperMarker,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => h.editorText().includes("rough words"), "live partial in editor");
+			expect(h.renderWidget()[0]).toContain("● REC");
+			expect(h.renderWidget()[2]).toContain("rough words");
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
+			expect(h.editorText()).toBe("prefix rough words");
+			expect(h.editorText().split("rough words").length - 1).toBe(1);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("single Esc runs final pass and replaces live text with clean words", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperMarker,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => h.editorText().includes("rough words"), "live partial in editor");
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.editorText()).toBe("prefix clean final words");
+			expect(h.editorText()).not.toContain("rough");
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("stt indicator renders only in below-editor widget, never setStatus", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
+			now: () => clock,
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			expect(h.renderWidget()[0]).toContain("● REC");
+			expect(h.widgetOptions()).toEqual({ placement: "belowEditor" });
+			expect(h.widgets.size).toBe(1);
+			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
+			clock += 100;
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.statusHistory.filter(([, v]) => v !== undefined)).toEqual([]);
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("user typing during recording is not clobbered", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperMarker,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => h.editorText().includes("rough words"), "first live partial");
+			h.ctx.ui.setEditorText("my own text");
+			await waitFor(() => h.editorText() !== "my own text", "next partial after typing");
+			expect(h.editorText().startsWith("my own text")).toBe(true);
+			expect(h.editorText()).toBe("my own text rough words");
+			expect(h.editorText()).not.toContain("prefix");
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("long pending commits at the quietest chunk and leaves a smaller remainder", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureBurst,
+				ORDO_STT_BIN: t.whisperChunks,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(
+				() => h.editorText() === `prefix w${COMMIT_CHUNKS} w${COMMIT_TAIL_CHUNKS}`,
+				"commit then remainder",
+			);
+			expect(chooseCommitCut(Array(COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS).fill(0.5))).toBe(COMMIT_CHUNKS);
+			expect(chooseCommitCut(Array(COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS - 1).fill(0.5))).toBeNull();
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("chooseCommitCut picks the quietest 100ms boundary in the 4-5s window", () => {
+		const n = COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS;
+		const rms = Array(n).fill(0.5);
+		rms[COMMIT_CHUNKS + 5] = 0.01;
+		rms[COMMIT_CHUNKS + 7] = 0;
+		expect(chooseCommitCut(rms)).toBe(COMMIT_CHUNKS + 7);
+		const tie = Array(n).fill(0.5);
+		tie[COMMIT_CHUNKS + 3] = 0.1;
+		tie[COMMIT_CHUNKS + 6] = 0.1;
+		expect(chooseCommitCut(tie)).toBe(COMMIT_CHUNKS + 3);
+		expect(chooseCommitCut(Array(n - 1).fill(0.5))).toBeNull();
+	});
+
+	test("double-Esc while generating starts recording and forwards neither Esc", async () => {
+		const t = makeTempScripts();
+		try {
+			{
+				let clock = 1000;
+				const h = makeHarness({
+					env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
+					now: () => clock,
+				});
+				const ed = await h.start();
+				try {
+					ed.handleInput("\x1b");
+					expect(ed.superCalls).toEqual([]);
+					clock += 200;
+					ed.handleInput("\x1b");
+					expect(ed.superCalls).toEqual([]);
+					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
+					h.advanceTimers(DOUBLE_MS + 100);
+					expect(ed.superCalls).toEqual([]);
+					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
+				} finally {
+					h.shutdown();
+				}
+			}
+			{
+				let clock = 1000;
+				const h = makeHarness({
+					env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
+					now: () => clock,
+				});
+				const ed = await h.start();
+				try {
+					ed.handleInput("\x1b");
+					clock += 200;
+					ed.handleInput("\x1b");
+					await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
+					ed.handleInput("\x1b");
+					await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+					const before = [...ed.superCalls];
+					expect(before).toEqual([]);
+					clock += DOUBLE_MS + 1;
+					ed.handleInput("\x1b");
+					expect(ed.superCalls).toEqual(before);
+					clock += 100;
+					ed.handleInput("\x1b");
+					expect(ed.superCalls).toEqual(before);
+					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
+					h.advanceTimers(DOUBLE_MS + 100);
+					expect(ed.superCalls).toEqual(before);
+					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
+				} finally {
+					h.shutdown();
+				}
+			}
+			{
+				let clock = 1000;
+				const h = makeHarness({
+					env: {
+						PATH: "",
+						ORDO_STT_CAPTURE_BIN: t.captureEmpty,
+						ORDO_STT_BIN: t.whisperOk,
+						ORDO_STT_MODEL: t.model,
+					},
+					now: () => clock,
+				});
+				const ed = await h.start();
+				try {
+					ed.handleInput("\x1b");
+					clock += 200;
+					ed.handleInput("\x1b");
+					ed.handleInput("\x1b");
+					await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
+					const before = [...ed.superCalls];
+					expect(before).toEqual([]);
+					clock += DOUBLE_MS + 1;
+					ed.handleInput("\x1b");
+					expect(ed.superCalls).toEqual(before);
+					clock += 100;
+					ed.handleInput("\x1b");
+					expect(ed.superCalls).toEqual(before);
+					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
+				} finally {
+					h.shutdown();
+				}
+			}
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("single Esc still pauses generation once after the hold window", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
+			now: () => clock,
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			expect(ed.superCalls).toEqual([]);
+			h.advanceTimers(DOUBLE_MS - 1);
+			expect(ed.superCalls).toEqual([]);
+			expect(h.widgets.size).toBe(0);
+			h.advanceTimers(1);
+			expect(ed.superCalls).toEqual(["\x1b"]);
+			h.advanceTimers(DOUBLE_MS * 2);
+			expect(ed.superCalls).toEqual(["\x1b"]);
+			expect(h.widgets.size).toBe(0);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("non-Esc key while Esc held flushes Esc first then the key, no recording", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
+			now: () => clock,
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			expect(ed.superCalls).toEqual([]);
+			ed.handleInput("x");
+			expect(ed.superCalls).toEqual(["\x1b", "x"]);
+			h.advanceTimers(DOUBLE_MS * 2);
+			expect(ed.superCalls).toEqual(["\x1b", "x"]);
+			expect(h.widgets.size).toBe(0);
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("final pass failure after a partial retains live text and preserves typed suffix", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperFailOnMarker,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => h.editorText().includes("rough words"), "live partial");
+			h.ctx.ui.setEditorText(h.editorText() + "!");
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.renderWidget()).toEqual(["✓ inserted 11 chars: rough words"]);
+			expect(h.editorText()).toBe("prefix rough words!");
+			expect(h.editorText().split("rough words").length - 1).toBe(1);
+			expect(h.editorText().split("!").length - 1).toBe(1);
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("final pass failure with no partial or committed text surfaces error state", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperFail, ORDO_STT_MODEL: t.model },
+			now: () => clock,
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
+			expect(h.renderWidget()).toEqual(["✗ stt: whisper-cli exited 3: model load failed"]);
+			expect(h.editorText()).toBe("");
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("slow final pass is bounded by FINAL_TIMEOUT_MS", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperSlow, ORDO_STT_MODEL: t.model },
+			now: () => clock,
+		});
+		const realSetTimeout = globalThis.setTimeout;
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
+			// Scale only the final-pass timeout down so the bound is proven without a 15 s wait.
+			globalThis.setTimeout = ((fn: (...a: any[]) => void, ms?: number, ...args: any[]) =>
+				realSetTimeout(fn, ms === FINAL_TIMEOUT_MS ? 40 : ms, ...args)) as any;
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
+			globalThis.setTimeout = realSetTimeout;
+			expect(h.renderWidget()).toEqual([`✗ stt: whisper-cli timed out after ${FINAL_TIMEOUT_MS} ms`]);
+		} finally {
+			globalThis.setTimeout = realSetTimeout;
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("live partial refines across consecutive passes with one copy", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperSized,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
+			const first = h.editorText();
+			await waitFor(() => h.editorText() !== first && /^prefix part\d+$/.test(h.editorText()), "refined partial");
+			const second = h.editorText();
+			expect(second.split("part").length - 1).toBe(1);
+			expect(h.renderWidget()[2]).toBe(second.slice("prefix ".length));
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("typing after a displayed partial preserves suffix without duplication", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperSized,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
+			const shown = h.editorText();
+			h.ctx.ui.setEditorText(shown + "!");
+			await waitFor(() => h.editorText() !== shown + "!" && /^prefix part\d+!$/.test(h.editorText()), "refined partial with suffix");
+			const refined = h.editorText();
+			expect(refined.split("part").length - 1).toBe(1);
+			expect(refined.split("!").length - 1).toBe(1);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("typing during the final pass preserves suffix without duplication", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperMarkerDelayed,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => h.editorText().includes("rough words"), "live partial");
+			ed.handleInput("\x1b");
+			h.ctx.ui.setEditorText(h.editorText() + "!");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.editorText()).toBe("prefix clean final words!");
+			expect(h.editorText()).not.toContain("rough");
+			expect(h.editorText().split("!").length - 1).toBe(1);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("middle edit of base survives next partial and final with one transcript copy", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperSized,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
+			const edited = h.editorText().replace("prefix", "preXfix");
+			h.ctx.ui.setEditorText(edited);
+			await waitFor(
+				() => h.editorText() !== edited && /^preXfix part\d+$/.test(h.editorText()),
+				"partial after base edit",
+			);
+			expect(h.editorText().split("part").length - 1).toBe(1);
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(/^preXfix part\d+$/.test(h.editorText())).toBe(true);
+			expect(h.editorText().split("part").length - 1).toBe(1);
+			expect(h.editorText()).not.toContain("prefix");
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("backspacing a typed suffix keeps it deleted across next partial and final", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperSized,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
+			const shown = h.editorText();
+			h.ctx.ui.setEditorText(shown + "!");
+			await waitFor(
+				() => h.editorText() !== shown + "!" && /^prefix part\d+!$/.test(h.editorText()),
+				"refined partial with suffix",
+			);
+			const withSuffix = h.editorText();
+			const backspaced = withSuffix.slice(0, -1);
+			h.ctx.ui.setEditorText(backspaced);
+			await waitFor(
+				() => h.editorText() !== backspaced && /^prefix part\d+$/.test(h.editorText()),
+				"partial after suffix backspace",
+			);
+			expect(h.editorText()).not.toContain("!");
+			expect(h.editorText().split("part").length - 1).toBe(1);
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(/^prefix part\d+$/.test(h.editorText())).toBe(true);
+			expect(h.editorText()).not.toContain("!");
+			expect(h.editorText().split("part").length - 1).toBe(1);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("editing or backspacing into a displayed partial is replaced without duplication", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperSized,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
+			const original = h.editorText();
+			const midEdit = original.replace("part", "parX");
+			h.ctx.ui.setEditorText(midEdit);
+			await waitFor(
+				() => h.editorText() !== midEdit && /^prefix part\d+$/.test(h.editorText()),
+				"partial after mid-transcript edit",
+			);
+			expect(h.editorText()).not.toContain("parX");
+			expect(h.editorText().split("part").length - 1).toBe(1);
+			const cut = h.editorText().slice(0, -1);
+			h.ctx.ui.setEditorText(cut);
+			await waitFor(
+				() => h.editorText() !== cut && /^prefix part\d+$/.test(h.editorText()),
+				"partial after transcript backspace",
+			);
+			expect(h.editorText().split("part").length - 1).toBe(1);
+			expect(h.editorText()).not.toContain("parX");
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("commit reset retries a remainder regrown to the attempted commit length", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureRegrow,
+				ORDO_STT_BIN: t.whisperChunks,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => h.editorText() === `prefix w${COMMIT_CHUNKS}`, "first commit");
+			writeFileSync(t.regrowTrigger, "go");
+			await waitFor(
+				() => h.editorText() === `prefix w${COMMIT_CHUNKS} w${COMMIT_CHUNKS} w${COMMIT_TAIL_CHUNKS}`,
+				"regrown commit then remainder",
+			);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("combined base edit and suffix edit between ticks keeps both with one transcript copy", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperSized,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
+			const combined = h.editorText().replace("prefix", "preXfix") + "!";
+			h.ctx.ui.setEditorText(combined);
+			await waitFor(
+				() => h.editorText() !== combined && /^preXfix part\d+!$/.test(h.editorText()),
+				"partial after combined base and suffix edit",
+			);
+			expect(h.editorText().split("part").length - 1).toBe(1);
+			expect(h.editorText().split("!").length - 1).toBe(1);
+			expect(h.editorText()).not.toContain("prefix");
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(/^preXfix part\d+!$/.test(h.editorText())).toBe(true);
+			expect(h.editorText().split("part").length - 1).toBe(1);
+			expect(h.editorText().split("!").length - 1).toBe(1);
+			expect(h.editorText()).not.toContain("prefix");
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("combined transcript edit and suffix change preserves suffix after tick and final", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperSized,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
+			const shown = h.editorText();
+			h.ctx.ui.setEditorText(shown + "!");
+			await waitFor(
+				() => h.editorText() !== shown + "!" && /^prefix part\d+!$/.test(h.editorText()),
+				"partial with suffix",
+			);
+			const combined = h.editorText().replace("part", "parX") + "?";
+			h.ctx.ui.setEditorText(combined);
+			await waitFor(
+				() => h.editorText() !== combined && /^prefix part\d+!\?$/.test(h.editorText()),
+				"partial after combined transcript and suffix edit",
+			);
+			expect(h.editorText()).not.toContain("parX");
+			expect(h.editorText().split("part").length - 1).toBe(1);
+			expect(h.editorText().endsWith("!?")).toBe(true);
+			ed.handleInput("\x1b");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(/^prefix part\d+!\?$/.test(h.editorText())).toBe(true);
+			expect(h.editorText()).not.toContain("parX");
+			expect(h.editorText().split("part").length - 1).toBe(1);
+			expect(h.editorText().endsWith("!?")).toBe(true);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("combined base and suffix edit during the final pass keeps both with one transcript copy", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperMarkerDelayed,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix",
+		});
+		try {
+			const ed = await h.start();
+			ed.handleInput("\x1b");
+			clock += 200;
+			ed.handleInput("\x1b");
+			await waitFor(() => h.editorText().includes("rough words"), "live partial");
+			ed.handleInput("\x1b");
+			h.ctx.ui.setEditorText(h.editorText().replace("prefix", "preXfix") + "!");
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.editorText()).toBe("preXfix clean final words!");
+			expect(h.editorText()).not.toContain("rough");
+			expect(h.editorText()).not.toContain("prefix");
+			expect(h.editorText().split("!").length - 1).toBe(1);
 		} finally {
 			h.shutdown();
 			t.cleanup();

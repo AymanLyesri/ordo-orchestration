@@ -1,7 +1,9 @@
 // Local structural types only (no pi package imports at top level).
-// Offline speech-to-text (STT): double-Esc starts capture, single Esc stops, a live bar
-// visualizer + state indicator render below the editor, whisper.cpp transcribes locally,
-// and the transcript is appended to the prompt editor for review (no auto-submit).
+// Offline speech-to-text (STT): double-Esc starts capture, single Esc stops, live partial
+// transcripts refine in the prompt editor while recording, a hold-forward double-Esc keeps
+// generation running, the below-editor widget is the only indicator, whisper.cpp transcribes
+// locally, and the transcript is appended to the prompt editor for review (no auto-submit).
+// Editing inside a displayed live transcript slot is replaced by the next pass (STT-owned).
 //
 // Local paths (env overrides):
 //   ORDO_STT_BIN          ~/.local/share/ordo-stt/bin/whisper-cli
@@ -19,6 +21,13 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 export const DOUBLE_MS = 350;
+export const PARTIAL_TICK_MS = 800;
+export const PARTIAL_MIN_AUDIO_MS = 600;
+export const PARTIAL_TIMEOUT_MS = 4000;
+// Measured whisper-cli on 9 s of 16 kHz PCM: ~2.3 s, so a 4 s commit window stays under 2 s.
+export const COMMIT_CHUNKS = 40;
+export const COMMIT_TAIL_CHUNKS = 10;
+export const FINAL_TIMEOUT_MS = 15000;
 export type SttState = "idle" | "recording" | "transcribing" | "result" | "error";
 export type SttEscState = { mode: SttState; lastEscAt: number; suppressUntil: number };
 export type SttEscAction = "forward" | "start" | "stop" | "ignore";
@@ -52,6 +61,16 @@ export function nextEscState(
 		};
 	}
 	return { action: "forward", state: { ...state, lastEscAt: now } };
+}
+
+export function chooseCommitCut(rms: number[]): number | null {
+	const end = COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS;
+	if (rms.length < end) return null;
+	let best = COMMIT_CHUNKS;
+	for (let i = COMMIT_CHUNKS + 1; i < end; i++) {
+		if (rms[i] < rms[best]) best = i;
+	}
+	return best;
 }
 
 export function pcmRms(buf: Buffer): number {
@@ -97,6 +116,7 @@ export type SttWidgetView = {
 	seconds?: number;
 	message?: string;
 	preview?: string;
+	liveText?: string;
 };
 
 function formatClock(seconds: number): string {
@@ -117,7 +137,11 @@ export function renderSttWidget(view: SttWidgetView): string[] {
 				const idx = Math.min(8, Math.max(0, Math.round(lv * BAR_GLYPHS.length)));
 				bars.push(BAR_GLYPHS[idx]);
 			}
-			return [`● REC ${formatClock(view.seconds ?? 0)}  Esc to stop`, bars.join("")];
+			return [
+				`● REC ${formatClock(view.seconds ?? 0)}  Esc to stop`,
+				bars.join(""),
+				...(view.liveText ? [view.liveText] : []),
+			];
 		}
 		case "transcribing":
 			return ["… transcribing"];
@@ -311,12 +335,16 @@ export type SttDeps = {
 	env?: Record<string, string | undefined>;
 	now?: () => number;
 	spawn?: SpawnFn;
+	setTimer?: (fn: () => void, ms: number) => any;
+	clearTimer?: (handle: any) => void;
 };
 
 export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 	const env = deps.env ?? process.env;
 	const now = deps.now ?? (() => Date.now());
 	const spawnImpl = deps.spawn ?? nodeSpawn;
+	const setTimer = deps.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+	const clearTimer = deps.clearTimer ?? ((h: any) => clearTimeout(h));
 
 	let ctx: any;
 
@@ -326,12 +354,59 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 	let levels: number[] = [];
 	let startedAt = 0;
 	let tickTimer: ReturnType<typeof setInterval> | undefined;
+	let partialTimer: ReturnType<typeof setInterval> | undefined;
 	let capture: CaptureHandle | null = null;
 	let captureRunning = false;
 	let transcribeChild: any = null;
 	let tuiRef: any = null;
 	let widgetInstalled = false;
 	let disposed = false;
+	let baseText = "";
+	let committedText = "";
+	let liveText = "";
+	let tailText = "";
+	let lastWrittenText = "";
+	let pending: { pcm: Buffer; rms: number }[] = [];
+	let consumedChunks = 0;
+	let lastAttemptedChunks = 0;
+	let passGeneration = 0;
+	let recDir = "";
+	let wavSeq = 0;
+	let heldEsc: { data: string; token: number } | null = null;
+	let heldTimer: any = null;
+	let heldToken = 0;
+	let forwardToSuper: ((data: string) => void) | null = null;
+
+	const paths = resolveSttPaths(env);
+
+	const cancelHeldEsc = () => {
+		if (heldTimer !== null) clearTimer(heldTimer);
+		heldTimer = null;
+		heldEsc = null;
+		heldToken++;
+	};
+
+	const flushHeldEsc = () => {
+		if (!heldEsc) return;
+		const data = heldEsc.data;
+		cancelHeldEsc();
+		forwardToSuper?.(data);
+	};
+
+	const armHeldEsc = (data: string) => {
+		cancelHeldEsc();
+		const token = ++heldToken;
+		heldEsc = { data, token };
+		heldTimer = setTimer(() => {
+			heldTimer = null;
+			if (!heldEsc || heldEsc.token !== token) return;
+			const d = heldEsc.data;
+			heldEsc = null;
+			heldToken++;
+			if (escState.mode === "recording" || escState.mode === "transcribing") return;
+			forwardToSuper?.(d);
+		}, DOUBLE_MS);
+	};
 
 	const view = (): SttWidgetView => {
 		const seconds = escState.mode === "recording" ? (now() - startedAt) / 1000 : 0;
@@ -341,22 +416,8 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 			seconds,
 			message: errorMessage,
 			preview: resultPreview,
+			liveText: appendTranscript(committedText, liveText),
 		};
-	};
-
-	const statusText = (): string | undefined => {
-		switch (escState.mode) {
-			case "idle":
-				return undefined;
-			case "recording":
-				return `● REC ${formatClock((now() - startedAt) / 1000)}`;
-			case "transcribing":
-				return "… transcribing";
-			case "result":
-				return "✓ stt inserted";
-			case "error":
-				return `✗ stt: ${errorMessage}`;
-		}
 	};
 
 	const syncUI = () => {
@@ -366,7 +427,6 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 				ctx.ui.setWidget("ordo-stt", undefined);
 				widgetInstalled = false;
 			}
-			ctx.ui.setStatus("ordo-stt", undefined);
 			return;
 		}
 		if (!widgetInstalled) {
@@ -383,7 +443,6 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 			);
 			widgetInstalled = true;
 		}
-		ctx.ui.setStatus("ordo-stt", statusText());
 		tuiRef?.requestRender?.();
 	};
 
@@ -392,29 +451,243 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		tickTimer = undefined;
 	};
 
-	const fail = (msg: string) => {
-		clearTick();
-		if (capture) {
-			capture.kill();
-			capture = null;
+	const clearPartialTimer = () => {
+		if (partialTimer) clearInterval(partialTimer);
+		partialTimer = undefined;
+	};
+
+	const removeRecDir = () => {
+		if (recDir) {
+			try {
+				rmSync(recDir, { recursive: true, force: true });
+			} catch {}
+			recDir = "";
 		}
-		captureRunning = false;
+	};
+
+	const killTranscribeChild = () => {
 		if (transcribeChild) {
 			try {
 				transcribeChild.kill("SIGKILL");
 			} catch {}
 			transcribeChild = null;
 		}
+	};
+
+	const renderEditorText = () =>
+		appendTranscript(baseText, appendTranscript(committedText, liveText)) + tailText;
+
+	const reanchorEditor = () => {
+		const cur = ctx.ui.getEditorText();
+		if (cur === lastWrittenText) return;
+		const transcript = appendTranscript(committedText, liveText);
+		const body = appendTranscript(baseText, transcript);
+
+		// 1. Our displayed transcript is still intact: split user base and suffix around it.
+		if (transcript.length > 0) {
+			const idx = cur.lastIndexOf(transcript);
+			if (idx >= 0) {
+				baseText = cur.slice(0, idx);
+				tailText = cur.slice(idx + transcript.length);
+				lastWrittenText = cur;
+				return;
+			}
+		}
+
+		// 2. Nothing transcribed yet: only base and suffix state exist.
+		if (transcript.length === 0) {
+			if (body.length > 0 && cur.startsWith(body)) {
+				tailText = cur.slice(body.length);
+				lastWrittenText = cur;
+				return;
+			}
+			if (cur.length < lastWrittenText.length && lastWrittenText.startsWith(cur)) {
+				if (cur.length >= baseText.length) {
+					tailText = cur.slice(baseText.length);
+				} else {
+					baseText = cur;
+					tailText = "";
+				}
+				lastWrittenText = cur;
+				return;
+			}
+			if (tailText.length > 0 && cur.endsWith(tailText)) {
+				baseText = cur.slice(0, cur.length - tailText.length);
+				lastWrittenText = cur;
+				return;
+			}
+			baseText = cur;
+			tailText = "";
+			lastWrittenText = cur;
+			return;
+		}
+
+		// 3. Pure deletion from the end that reached the transcript or base.
+		if (cur.length < lastWrittenText.length && lastWrittenText.startsWith(cur)) {
+			if (!baseText || cur.startsWith(baseText)) {
+				committedText = "";
+				liveText = "";
+				tailText = "";
+			} else if (baseText.startsWith(cur)) {
+				baseText = cur;
+				tailText = "";
+			} else {
+				baseText = cur;
+				committedText = "";
+				liveText = "";
+				tailText = "";
+			}
+			lastWrittenText = cur;
+			return;
+		}
+
+		// 4. Transcript edited: recover a surviving user suffix from the last observed tail.
+		let head = cur;
+		let suffix: string | null = null;
+		if (tailText.length > 0) {
+			let tailIdx = cur.lastIndexOf(tailText);
+			if (tailIdx >= 0 && tailText.length === 1) {
+				while (tailIdx > 0 && cur[tailIdx - 1] === tailText) tailIdx--;
+			}
+			if (tailIdx >= 0) {
+				suffix = cur.slice(tailIdx);
+				head = cur.slice(0, tailIdx);
+			}
+		}
+		if (suffix === null && tailText.length > 0) {
+			// User replaced the suffix with different punctuation while editing the transcript.
+			const punct = cur.match(/[!?.,;:]+$/);
+			if (punct && (!baseText || cur.slice(0, cur.length - punct[0].length).startsWith(baseText))) {
+				suffix = punct[0];
+				head = cur.slice(0, cur.length - suffix.length);
+			}
+		}
+		if (suffix !== null && (!baseText || head.startsWith(baseText))) {
+			committedText = "";
+			liveText = "";
+			tailText = suffix;
+			lastWrittenText = cur;
+			return;
+		}
+
+		// 5. Transcript edited after an intact base: drop the stale transcript, keep the base.
+		if (baseText && cur.startsWith(baseText)) {
+			committedText = "";
+			liveText = "";
+			// Preserve any suffix we could identify; otherwise treat the rest as edited transcript.
+			tailText = suffix ?? "";
+			lastWrittenText = cur;
+			return;
+		}
+
+		// 6. Cannot separate user text from our transcript: adopt the buffer as base.
+		baseText = cur;
+		committedText = "";
+		liveText = "";
+		tailText = suffix ?? "";
+		lastWrittenText = cur;
+	};
+
+	const flushEditor = () => {
+		const cur = ctx.ui.getEditorText();
+		const next = renderEditorText();
+		if (next !== cur) ctx.ui.setEditorText(next);
+		lastWrittenText = next;
+	};
+
+	const writePassWav = (pcm: Buffer): string => {
+		if (!recDir) recDir = mkdtempSync(join(tmpdir(), "ordo-stt-"));
+		const wavPath = join(recDir, `pass-${++wavSeq}.wav`);
+		writeFileSync(wavPath, makeWav(pcm, 16000));
+		return wavPath;
+	};
+
+	const runTranscribe = (wavPath: string, timeoutMs: number): Promise<string> => {
+		const gen = ++passGeneration;
+		const wrapped: SpawnFn = ((...args: any[]) => {
+			const child = (spawnImpl as any)(...args);
+			transcribeChild = child;
+			child.on("close", () => {
+				if (transcribeChild === child) transcribeChild = null;
+			});
+			return child;
+		}) as SpawnFn;
+		return transcribeWav(wavPath, { bin: paths.bin, model: paths.model, timeoutMs }, wrapped).then((text) => {
+			if (gen !== passGeneration || disposed) throw new Error("stt: pass cancelled");
+			return text;
+		});
+	};
+
+	const transcribePass = async (pcm: Buffer, timeoutMs: number): Promise<string> => {
+		const wavPath = writePassWav(pcm);
+		try {
+			return await runTranscribe(wavPath, timeoutMs);
+		} finally {
+			try {
+				rmSync(wavPath, { force: true });
+			} catch {}
+		}
+	};
+
+	const runPartialTick = async () => {
+		if (escState.mode !== "recording" || transcribeChild) return;
+		if (pending.length * 100 < PARTIAL_MIN_AUDIO_MS) return;
+		if (pending.length === lastAttemptedChunks) return;
+		const chunks = pending.length;
+		const cut = chooseCommitCut(pending.map((c) => c.rms));
+		const slice = cut === null ? pending : pending.slice(0, cut);
+		const pcm = Buffer.concat(slice.map((c) => c.pcm));
+		lastAttemptedChunks = chunks;
+		try {
+			const text = await transcribePass(pcm, PARTIAL_TIMEOUT_MS);
+			if (disposed || escState.mode !== "recording") return;
+			reanchorEditor();
+			if (cut !== null) {
+				committedText = appendTranscript(committedText, text);
+				liveText = "";
+				pending = pending.slice(cut);
+				consumedChunks += cut;
+				lastAttemptedChunks = 0;
+			} else {
+				liveText = text;
+			}
+			flushEditor();
+			syncUI();
+		} catch {
+			// Partial pass failures are swallowed: the final Esc pass stays authoritative.
+		}
+	};
+
+	const fail = (msg: string) => {
+		cancelHeldEsc();
+		clearTick();
+		clearPartialTimer();
+		passGeneration++;
+		killTranscribeChild();
+		if (capture) {
+			capture.kill();
+			capture = null;
+		}
+		captureRunning = false;
+		pending = [];
+		removeRecDir();
 		errorMessage = stripStt(msg);
 		escState = { ...escState, mode: "error" };
 		syncUI();
 	};
 
-	const paths = resolveSttPaths(env);
-
 	const startRecording = () => {
+		cancelHeldEsc();
 		errorMessage = "";
 		resultPreview = "";
+		baseText = ctx.ui.getEditorText();
+		committedText = "";
+		liveText = "";
+		tailText = "";
+		lastWrittenText = baseText;
+		pending = [];
+		consumedChunks = 0;
+		lastAttemptedChunks = 0;
 		const captureBin = findOnPath(paths.capture, env);
 		if (!captureBin) {
 			fail(`capture command not found: ${paths.capture}`);
@@ -432,12 +705,16 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		startedAt = now();
 		escState = { ...escState, mode: "recording" };
 		captureRunning = true;
+		removeRecDir();
+		recDir = mkdtempSync(join(tmpdir(), "ordo-stt-"));
 		try {
 			capture = startCaptureProcess(
 				captureBin,
 				(chunk) => {
-					levels.push(pcmRms(chunk));
+					const rms = pcmRms(chunk);
+					levels.push(rms);
 					if (levels.length > BAR_COUNT) levels.shift();
+					pending.push({ pcm: Buffer.from(chunk), rms });
 					if (escState.mode === "recording") syncUI();
 				},
 				spawnImpl,
@@ -452,46 +729,55 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		tickTimer = setInterval(() => {
 			if (escState.mode === "recording") syncUI();
 		}, 80);
+		partialTimer = setInterval(() => {
+			void runPartialTick();
+		}, PARTIAL_TICK_MS);
 		syncUI();
 	};
 
 	const stopRecording = async () => {
 		clearTick();
+		clearPartialTimer();
 		captureRunning = false;
+		passGeneration++;
+		killTranscribeChild();
 		const handle = capture;
-		const pcm = handle ? await handle.stop() : Buffer.alloc(0);
-		if (capture === handle) capture = null;
-		if (disposed) return;
-		let dir = "";
 		try {
-			if (pcm.length < 2) throw new Error("stt: no audio captured");
-			dir = mkdtempSync(join(tmpdir(), "ordo-stt-"));
-			const wavPath = join(dir, "capture.wav");
-			writeFileSync(wavPath, makeWav(pcm, 16000));
-			const text = await new Promise<string>((resolve, reject) => {
-				// Keep a handle on the transcribe child so shutdown can kill it.
-				const origSpawn = spawnImpl;
-				const wrapped: SpawnFn = ((...args: any[]) => {
-					const child = (origSpawn as any)(...args);
-					transcribeChild = child;
-					child.on("close", () => {
-						if (transcribeChild === child) transcribeChild = null;
-					});
-					return child;
-				}) as SpawnFn;
-				transcribeWav(wavPath, { bin: paths.bin, model: paths.model }, wrapped).then(resolve, reject);
-			});
+			const pcm = handle ? await handle.stop() : Buffer.alloc(0);
+			if (capture === handle) capture = null;
 			if (disposed) return;
-			const existing = ctx.ui.getEditorText();
-			const next = appendTranscript(existing, text);
-			ctx.ui.setEditorText(next);
-			resultPreview = text;
+			if (pcm.length < 2) throw new Error("stt: no audio captured");
+			reanchorEditor();
+			const completeEnd = (consumedChunks + pending.length) * 3200;
+			const tail = pcm.length > completeEnd ? pcm.subarray(completeEnd) : Buffer.alloc(0);
+			const pendingPcm = Buffer.concat([...pending.map((c) => c.pcm), tail]);
+			let finalText = "";
+			let finalFailed: unknown = null;
+			let finalOk = false;
+			if (pendingPcm.length > 0) {
+				try {
+					finalText = await transcribePass(pendingPcm, FINAL_TIMEOUT_MS);
+					finalOk = true;
+				} catch (err) {
+					finalFailed = err;
+				}
+			}
+			if (disposed) return;
+			reanchorEditor();
+			if (!finalOk) finalText = liveText;
+			if (finalFailed && !committedText && !liveText) throw finalFailed;
+			const full = appendTranscript(committedText, finalText);
+			const next = appendTranscript(baseText, full) + tailText;
+			if (next !== ctx.ui.getEditorText()) ctx.ui.setEditorText(next);
+			lastWrittenText = next;
+			resultPreview = full;
 			escState = { ...escState, mode: "result" };
 			syncUI();
 		} catch (err) {
 			if (!disposed) fail(err instanceof Error ? err.message : String(err));
 		} finally {
-			if (dir) rmSync(dir, { recursive: true, force: true });
+			pending = [];
+			removeRecDir();
 		}
 	};
 
@@ -500,49 +786,65 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		ctx = sessionCtx;
 		const CE = deps.CustomEditor ?? (await import("@earendil-works/pi-coding-agent")).CustomEditor;
 		class SttEditor extends CE {
+			forward(data: string): void {
+				super.handleInput(data);
+			}
 			handleInput(data: string): void {
 				if (!isEscapeKey(data)) {
+					flushHeldEsc();
 					super.handleInput(data);
 					return;
 				}
 				if (this.isShowingAutocomplete()) {
+					flushHeldEsc();
 					super.handleInput(data);
 					return;
 				}
 				const res = nextEscState(escState, "escape", now());
 				escState = res.state;
 				if (res.action === "forward") {
-					super.handleInput(data);
+					flushHeldEsc();
+					armHeldEsc(data);
 					return;
 				}
-				if (res.action === "ignore") return;
+				if (res.action === "ignore") {
+					cancelHeldEsc();
+					return;
+				}
 				if (res.action === "start") {
+					cancelHeldEsc();
 					startRecording();
 					return;
 				}
 				if (res.action === "stop") {
+					cancelHeldEsc();
 					syncUI();
 					void stopRecording();
 				}
 			}
 		}
-		ctx.ui.setEditorComponent?.((tui: any, theme: any, keybindings: any) => new SttEditor(tui, theme, keybindings));
+		ctx.ui.setEditorComponent?.((tui: any, theme: any, keybindings: any) => {
+			const ed = new SttEditor(tui, theme, keybindings);
+			forwardToSuper = (d: string) => ed.forward(d);
+			return ed;
+		});
 		syncUI();
 	});
 
 	pi.on("session_shutdown", () => {
 		disposed = true;
+		cancelHeldEsc();
+		forwardToSuper = null;
 		clearTick();
+		clearPartialTimer();
+		passGeneration++;
 		captureRunning = false;
 		if (capture) {
 			capture.kill();
 			capture = null;
 		}
-		if (transcribeChild) {
-			try {
-				transcribeChild.kill("SIGKILL");
-			} catch {}
-			transcribeChild = null;
-		}
+		killTranscribeChild();
+		pending = [];
+		removeRecDir();
 	});
 }
