@@ -1,8 +1,9 @@
 // Local structural types only (no pi package imports at top level).
-// Offline speech-to-text (STT): double-Esc starts capture, single Esc stops, live partial
-// transcripts refine in the prompt editor while recording, a hold-forward double-Esc keeps
-// generation running, the below-editor widget is the only indicator, whisper.cpp transcribes
-// locally, and the transcript is appended to the prompt editor for review (no auto-submit).
+// Offline speech-to-text (STT): global ctrl+space toggles capture (idle/result/error -> record,
+// recording -> stop/final pass/insert), Esc cancels recording only, live partial transcripts
+// refine in the prompt editor while recording, the below-editor widget is the only indicator
+// with a dB-smoothed bar visualizer, whisper.cpp transcribes locally, and the transcript is
+// appended to the prompt editor for review (no auto-submit).
 // Editing inside a displayed live transcript slot is replaced by the next pass (STT-owned).
 //
 // Local paths (env overrides):
@@ -20,7 +21,6 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-export const DOUBLE_MS = 350;
 export const PARTIAL_TICK_MS = 800;
 export const PARTIAL_MIN_AUDIO_MS = 600;
 export const PARTIAL_TIMEOUT_MS = 4000;
@@ -29,11 +29,12 @@ export const COMMIT_CHUNKS = 40;
 export const COMMIT_TAIL_CHUNKS = 10;
 export const FINAL_TIMEOUT_MS = 15000;
 export type SttState = "idle" | "recording" | "transcribing" | "result" | "error";
-export type SttEscState = { mode: SttState; lastEscAt: number; suppressUntil: number };
-export type SttEscAction = "forward" | "start" | "stop" | "ignore";
 
 export const BAR_GLYPHS = " ▁▂▃▄▅▆▇█";
 export const BAR_COUNT = 24;
+export const VISUAL_TICK_MS = 50;
+export const BAR_ATTACK = 0.6;
+export const BAR_DECAY = 0.22;
 
 function isEscapeKey(data: string): boolean {
 	if (data === "\x1b") return true;
@@ -41,26 +42,37 @@ function isEscapeKey(data: string): boolean {
 	return /^\x1b\[27(?:;1(?::1)?)?u$/.test(data);
 }
 
-export function nextEscState(
-	state: SttEscState,
-	_key: "escape",
-	now: number,
-): { action: SttEscAction; state: SttEscState } {
-	if (state.mode === "transcribing") return { action: "ignore", state };
-	if (state.suppressUntil > 0 && now <= state.suppressUntil) return { action: "ignore", state };
-	if (state.mode === "recording") {
-		return {
-			action: "stop",
-			state: { mode: "transcribing", lastEscAt: 0, suppressUntil: now + DOUBLE_MS },
-		};
+export function isCtrlSpaceKey(data: string): boolean {
+	if (data === "\x00") return true;
+	// Kitty CSI-u ctrl+space: codepoint 32, mod param 5 (ctrl=4 + 1), optional event type.
+	if (/^\x1b\[32(?::\d*)?(?::\d+)?;5(?::[123])?u$/.test(data)) return true;
+	// modifyOtherKeys ctrl+space: CSI 27 ; mod 5 ; codepoint 32 ~.
+	return /^\x1b\[27;5;32~$/.test(data);
+}
+
+// dB scaling so normal speech lands mid-range instead of near-zero.
+// Floor -64 dB (brief's -60 floor left 0.12 at 0.693, below the 0.7 contract).
+export function rmsToBarLevel(rms: number): number {
+	if (!(rms > 0)) return 0;
+	const clamped = Math.min(1, Math.max(0, rms));
+	const db = Math.max(-64, 20 * Math.log10(clamped));
+	return Math.min(1, Math.max(0, (db + 64) / 64));
+}
+
+export function smoothBarLevels(
+	current: number[],
+	target: number[],
+	attack = BAR_ATTACK,
+	decay = BAR_DECAY,
+): number[] {
+	const out: number[] = [];
+	for (let i = 0; i < BAR_COUNT; i++) {
+		const cur = current[i] ?? 0;
+		const tgt = target[i] ?? 0;
+		const rate = tgt > cur ? attack : decay;
+		out.push(cur + (tgt - cur) * rate);
 	}
-	if (state.lastEscAt > 0 && now >= state.lastEscAt && now - state.lastEscAt <= DOUBLE_MS) {
-		return {
-			action: "start",
-			state: { mode: "recording", lastEscAt: 0, suppressUntil: state.suppressUntil },
-		};
-	}
-	return { action: "forward", state: { ...state, lastEscAt: now } };
+	return out;
 }
 
 export function chooseCommitCut(rms: number[]): number | null {
@@ -138,7 +150,7 @@ export function renderSttWidget(view: SttWidgetView): string[] {
 				bars.push(BAR_GLYPHS[idx]);
 			}
 			return [
-				`● REC ${formatClock(view.seconds ?? 0)}  Esc to stop`,
+				`● REC ${formatClock(view.seconds ?? 0)}  ctrl+space stop · Esc cancel`,
 				bars.join(""),
 				...(view.liveText ? [view.liveText] : []),
 			];
@@ -331,7 +343,6 @@ function startCaptureProcess(
 }
 
 export type SttDeps = {
-	CustomEditor?: any;
 	env?: Record<string, string | undefined>;
 	now?: () => number;
 	spawn?: SpawnFn;
@@ -348,10 +359,11 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 
 	let ctx: any;
 
-	let escState: SttEscState = { mode: "idle", lastEscAt: 0, suppressUntil: 0 };
+	let mode: SttState = "idle";
 	let errorMessage = "";
 	let resultPreview = "";
-	let levels: number[] = [];
+	let targetLevels: number[] = [];
+	let displayLevels: number[] = Array(BAR_COUNT).fill(0);
 	let startedAt = 0;
 	let tickTimer: ReturnType<typeof setInterval> | undefined;
 	let partialTimer: ReturnType<typeof setInterval> | undefined;
@@ -372,47 +384,15 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 	let passGeneration = 0;
 	let recDir = "";
 	let wavSeq = 0;
-	let heldEsc: { data: string; token: number } | null = null;
-	let heldTimer: any = null;
-	let heldToken = 0;
-	let forwardToSuper: ((data: string) => void) | null = null;
+	let unsubInput: (() => void) | null = null;
 
 	const paths = resolveSttPaths(env);
 
-	const cancelHeldEsc = () => {
-		if (heldTimer !== null) clearTimer(heldTimer);
-		heldTimer = null;
-		heldEsc = null;
-		heldToken++;
-	};
-
-	const flushHeldEsc = () => {
-		if (!heldEsc) return;
-		const data = heldEsc.data;
-		cancelHeldEsc();
-		forwardToSuper?.(data);
-	};
-
-	const armHeldEsc = (data: string) => {
-		cancelHeldEsc();
-		const token = ++heldToken;
-		heldEsc = { data, token };
-		heldTimer = setTimer(() => {
-			heldTimer = null;
-			if (!heldEsc || heldEsc.token !== token) return;
-			const d = heldEsc.data;
-			heldEsc = null;
-			heldToken++;
-			if (escState.mode === "recording" || escState.mode === "transcribing") return;
-			forwardToSuper?.(d);
-		}, DOUBLE_MS);
-	};
-
 	const view = (): SttWidgetView => {
-		const seconds = escState.mode === "recording" ? (now() - startedAt) / 1000 : 0;
+		const seconds = mode === "recording" ? (now() - startedAt) / 1000 : 0;
 		return {
-			mode: escState.mode,
-			levels,
+			mode,
+			levels: displayLevels,
 			seconds,
 			message: errorMessage,
 			preview: resultPreview,
@@ -422,7 +402,7 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 
 	const syncUI = () => {
 		if (!ctx?.ui || disposed) return;
-		if (escState.mode === "idle") {
+		if (mode === "idle") {
 			if (widgetInstalled) {
 				ctx.ui.setWidget("ordo-stt", undefined);
 				widgetInstalled = false;
@@ -630,7 +610,7 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 	};
 
 	const runPartialTick = async () => {
-		if (escState.mode !== "recording" || transcribeChild) return;
+		if (mode !== "recording" || transcribeChild) return;
 		if (pending.length * 100 < PARTIAL_MIN_AUDIO_MS) return;
 		if (pending.length === lastAttemptedChunks) return;
 		const chunks = pending.length;
@@ -640,7 +620,7 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		lastAttemptedChunks = chunks;
 		try {
 			const text = await transcribePass(pcm, PARTIAL_TIMEOUT_MS);
-			if (disposed || escState.mode !== "recording") return;
+			if (disposed || mode !== "recording") return;
 			reanchorEditor();
 			if (cut !== null) {
 				committedText = appendTranscript(committedText, text);
@@ -659,7 +639,6 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 	};
 
 	const fail = (msg: string) => {
-		cancelHeldEsc();
 		clearTick();
 		clearPartialTimer();
 		passGeneration++;
@@ -672,12 +651,11 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		pending = [];
 		removeRecDir();
 		errorMessage = stripStt(msg);
-		escState = { ...escState, mode: "error" };
+		mode = "error";
 		syncUI();
 	};
 
 	const startRecording = () => {
-		cancelHeldEsc();
 		errorMessage = "";
 		resultPreview = "";
 		baseText = ctx.ui.getEditorText();
@@ -701,9 +679,10 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 			fail(`missing model at ${paths.model}`);
 			return;
 		}
-		levels = [];
+		targetLevels = [];
+		displayLevels = Array(BAR_COUNT).fill(0);
 		startedAt = now();
-		escState = { ...escState, mode: "recording" };
+		mode = "recording";
 		captureRunning = true;
 		removeRecDir();
 		recDir = mkdtempSync(join(tmpdir(), "ordo-stt-"));
@@ -712,10 +691,10 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 				captureBin,
 				(chunk) => {
 					const rms = pcmRms(chunk);
-					levels.push(rms);
-					if (levels.length > BAR_COUNT) levels.shift();
+					targetLevels.push(rmsToBarLevel(rms));
+					if (targetLevels.length > BAR_COUNT) targetLevels.shift();
 					pending.push({ pcm: Buffer.from(chunk), rms });
-					if (escState.mode === "recording") syncUI();
+					if (mode === "recording") syncUI();
 				},
 				spawnImpl,
 				(err) => {
@@ -727,8 +706,13 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 			return;
 		}
 		tickTimer = setInterval(() => {
-			if (escState.mode === "recording") syncUI();
-		}, 80);
+			if (mode !== "recording") return;
+			const padded = Array(BAR_COUNT - targetLevels.length)
+				.fill(0)
+				.concat(targetLevels);
+			displayLevels = smoothBarLevels(displayLevels, padded);
+			syncUI();
+		}, VISUAL_TICK_MS);
 		partialTimer = setInterval(() => {
 			void runPartialTick();
 		}, PARTIAL_TICK_MS);
@@ -736,6 +720,8 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 	};
 
 	const stopRecording = async () => {
+		mode = "transcribing";
+		syncUI();
 		clearTick();
 		clearPartialTimer();
 		captureRunning = false;
@@ -771,7 +757,7 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 			if (next !== ctx.ui.getEditorText()) ctx.ui.setEditorText(next);
 			lastWrittenText = next;
 			resultPreview = full;
-			escState = { ...escState, mode: "result" };
+			mode = "result";
 			syncUI();
 		} catch (err) {
 			if (!disposed) fail(err instanceof Error ? err.message : String(err));
@@ -781,60 +767,69 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		}
 	};
 
+	const cancelRecording = () => {
+		clearTick();
+		clearPartialTimer();
+		passGeneration++;
+		killTranscribeChild();
+		captureRunning = false;
+		if (capture) {
+			capture.kill();
+			capture = null;
+		}
+		pending = [];
+		removeRecDir();
+		reanchorEditor();
+		const restored = baseText + tailText;
+		if (restored !== ctx.ui.getEditorText()) ctx.ui.setEditorText(restored);
+		lastWrittenText = restored;
+		committedText = "";
+		liveText = "";
+		targetLevels = [];
+		displayLevels = Array(BAR_COUNT).fill(0);
+		resultPreview = "";
+		errorMessage = "";
+		mode = "idle";
+		syncUI();
+	};
+
+	const handleTerminalInput = (data: string): { consume?: boolean } | undefined => {
+		if (isCtrlSpaceKey(data)) {
+			if (mode === "recording") {
+				clearTick();
+				clearPartialTimer();
+				syncUI();
+				void stopRecording();
+			} else if (mode !== "transcribing") {
+				startRecording();
+			}
+			return { consume: true };
+		}
+		if (isEscapeKey(data)) {
+			if (mode === "recording") {
+				cancelRecording();
+				return { consume: true };
+			}
+			return undefined;
+		}
+		return undefined;
+	};
+
 	pi.on("session_start", async (_event: any, sessionCtx: any) => {
 		if (sessionCtx?.mode !== "tui") return;
 		ctx = sessionCtx;
-		const CE = deps.CustomEditor ?? (await import("@earendil-works/pi-coding-agent")).CustomEditor;
-		class SttEditor extends CE {
-			forward(data: string): void {
-				super.handleInput(data);
-			}
-			handleInput(data: string): void {
-				if (!isEscapeKey(data)) {
-					flushHeldEsc();
-					super.handleInput(data);
-					return;
-				}
-				if (this.isShowingAutocomplete()) {
-					flushHeldEsc();
-					super.handleInput(data);
-					return;
-				}
-				const res = nextEscState(escState, "escape", now());
-				escState = res.state;
-				if (res.action === "forward") {
-					flushHeldEsc();
-					armHeldEsc(data);
-					return;
-				}
-				if (res.action === "ignore") {
-					cancelHeldEsc();
-					return;
-				}
-				if (res.action === "start") {
-					cancelHeldEsc();
-					startRecording();
-					return;
-				}
-				if (res.action === "stop") {
-					cancelHeldEsc();
-					syncUI();
-					void stopRecording();
-				}
-			}
-		}
-		ctx.ui.setEditorComponent?.((tui: any, theme: any, keybindings: any) => {
-			const ed = new SttEditor(tui, theme, keybindings);
-			forwardToSuper = (d: string) => ed.forward(d);
-			return ed;
-		});
+		unsubInput = ctx.ui.onTerminalInput(handleTerminalInput);
 		syncUI();
 	});
 
 	pi.on("session_shutdown", () => {
 		disposed = true;
-		cancelHeldEsc();
-		forwardToSuper = null;
+		if (unsubInput) {
+			unsubInput();
+			unsubInput = null;
+		}
+		targetLevels = [];
+		displayLevels = [];
 		clearTick();
 		clearPartialTimer();
 		passGeneration++;

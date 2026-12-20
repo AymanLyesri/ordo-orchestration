@@ -5,37 +5,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sttExtension, {
 	appendTranscript,
+	BAR_ATTACK,
+	BAR_COUNT,
+	BAR_DECAY,
 	chooseCommitCut,
 	COMMIT_CHUNKS,
 	COMMIT_TAIL_CHUNKS,
-	DOUBLE_MS,
 	FINAL_TIMEOUT_MS,
+	isCtrlSpaceKey,
 	makeWav,
-	nextEscState,
 	pcmRms,
 	renderSttWidget,
 	resolveSttPaths,
+	rmsToBarLevel,
+	smoothBarLevels,
 	transcribeWav,
+	VISUAL_TICK_MS,
 } from "../extensions/stt.ts";
-
-class FakeCustomEditor {
-	superCalls: string[] = [];
-	autocomplete = false;
-	text = "";
-	constructor(public tui: any, public theme: any, public keybindings: any) {}
-	handleInput(data: string) {
-		this.superCalls.push(data);
-	}
-	isShowingAutocomplete() {
-		return this.autocomplete;
-	}
-	getText() {
-		return this.text;
-	}
-	setText(t: string) {
-		this.text = t;
-	}
-}
 
 type HarnessOpts = {
 	mode?: string;
@@ -52,8 +38,8 @@ function makeHarness(opts: HarnessOpts = {}) {
 			handlers[name] = fn;
 		},
 	};
-	let editorFactory: any;
-	let editor: FakeCustomEditor | undefined;
+	let inputHandler: ((data: string) => any) | null = null;
+	let listenerCount = 0;
 	const statuses: Record<string, string | undefined> = {};
 	const statusHistory: Array<[string, string | undefined]> = [];
 	const widgets = new Map<string, any>();
@@ -68,10 +54,14 @@ function makeHarness(opts: HarnessOpts = {}) {
 	const ctx: any = {
 		mode: opts.mode ?? "tui",
 		ui: {
-			setEditorComponent: (f: any) => {
-				editorFactory = f;
+			onTerminalInput: (h: (data: string) => any) => {
+				inputHandler = h;
+				listenerCount++;
+				return () => {
+					if (inputHandler === h) inputHandler = null;
+					listenerCount = Math.max(0, listenerCount - 1);
+				};
 			},
-			getEditorComponent: () => editorFactory,
 			setStatus: (k: string, v: string | undefined) => {
 				statuses[k] = v;
 				statusHistory.push([k, v]);
@@ -114,7 +104,6 @@ function makeHarness(opts: HarnessOpts = {}) {
 		}
 	};
 	sttExtension(pi, {
-		CustomEditor: FakeCustomEditor,
 		env: opts.env ?? { PATH: "" },
 		now: opts.now,
 		spawn: opts.spawn,
@@ -123,17 +112,18 @@ function makeHarness(opts: HarnessOpts = {}) {
 	});
 	const start = async () => {
 		await handlers.session_start({}, ctx);
-		if (editorFactory) editor = editorFactory(tui, {}, {});
-		return editor;
 	};
 	const shutdown = () => handlers.session_shutdown?.({}, ctx);
+	const input = (data: string) => (inputHandler ? inputHandler(data) : undefined);
+	const listeners = () => listenerCount;
 	const renderWidget = () => widgets.get("ordo-stt")?.render?.(80) ?? [];
 	return {
 		handlers,
 		ctx,
 		start,
 		shutdown,
-		editor: () => editor!,
+		input,
+		listeners,
 		tui,
 		statuses,
 		statusHistory,
@@ -325,39 +315,46 @@ fi
 	};
 }
 
-describe("escape state machine", () => {
-	test("single Esc forwards, second within 350ms starts, 351ms forwards twice", () => {
-		const r1 = nextEscState({ mode: "idle", lastEscAt: 0, suppressUntil: 0 }, "escape", 1000);
-		expect(r1.action).toBe("forward");
-		expect(r1.state.lastEscAt).toBe(1000);
-		const r2 = nextEscState(r1.state, "escape", 1000 + DOUBLE_MS);
-		expect(r2.action).toBe("start");
-		expect(r2.state.mode).toBe("recording");
-		const r3 = nextEscState(r1.state, "escape", 1000 + DOUBLE_MS + 1);
-		expect(r3.action).toBe("forward");
-		expect(r3.state.lastEscAt).toBe(1351);
+describe("ctrl+space key detection", () => {
+	test("accepts legacy, Kitty CSI-u, and modifyOtherKeys forms", () => {
+		expect(isCtrlSpaceKey("\x00")).toBe(true);
+		expect(isCtrlSpaceKey("\x1b[32;5u")).toBe(true);
+		expect(isCtrlSpaceKey("\x1b[32;5:1u")).toBe(true);
+		expect(isCtrlSpaceKey("\x1b[27;5;32~")).toBe(true);
 	});
 
-	test("recording consumes stop and sets suppress window; transcribing/trailing ignore", () => {
-		const stop = nextEscState({ mode: "recording", lastEscAt: 0, suppressUntil: 0 }, "escape", 5000);
-		expect(stop.action).toBe("stop");
-		expect(stop.state.mode).toBe("transcribing");
-		expect(stop.state.suppressUntil).toBe(5000 + DOUBLE_MS);
-		const during = nextEscState(stop.state, "escape", 5100);
-		expect(during.action).toBe("ignore");
-		expect(during.state).toEqual(stop.state);
-		const trailing = nextEscState({ mode: "result", lastEscAt: 0, suppressUntil: 5350 }, "escape", 5200);
-		expect(trailing.action).toBe("ignore");
-		const after = nextEscState({ mode: "idle", lastEscAt: 0, suppressUntil: 5350 }, "escape", 5400);
-		expect(after.action).toBe("forward");
+	test("rejects Esc, plain space, and other modifiers", () => {
+		expect(isCtrlSpaceKey("\x1b")).toBe(false);
+		expect(isCtrlSpaceKey(" ")).toBe(false);
+		expect(isCtrlSpaceKey("\x1b[32;2u")).toBe(false);
+		expect(isCtrlSpaceKey("\x1b[32;6u")).toBe(false);
+	});
+});
+
+describe("visualizer helpers", () => {
+	test("rmsToBarLevel maps silence to 0, speech mid-range, full scale to 1, monotonic", () => {
+		expect(rmsToBarLevel(0)).toBe(0);
+		expect(rmsToBarLevel(0.02)).toBeGreaterThan(0.4);
+		expect(rmsToBarLevel(0.12)).toBeGreaterThan(0.7);
+		expect(rmsToBarLevel(1)).toBe(1);
+		expect(rmsToBarLevel(0.05)).toBeGreaterThan(rmsToBarLevel(0.01));
+		expect(rmsToBarLevel(0.5)).toBeGreaterThan(rmsToBarLevel(0.2));
+		expect(rmsToBarLevel(2)).toBe(1);
 	});
 
-	test("result/error behave like idle for the next Esc", () => {
-		const r = nextEscState({ mode: "error", lastEscAt: 0, suppressUntil: 0 }, "escape", 100);
-		expect(r.action).toBe("forward");
-		expect(r.state.lastEscAt).toBe(100);
-		const r2 = nextEscState(r.state, "escape", 200);
-		expect(r2.action).toBe("start");
+	test("smoothBarLevels attacks toward target, decays toward 0, deterministic, BAR_COUNT length", () => {
+		expect(VISUAL_TICK_MS).toBe(50);
+		expect(BAR_ATTACK).toBe(0.6);
+		expect(BAR_DECAY).toBe(0.22);
+		const up = smoothBarLevels(Array(BAR_COUNT).fill(0), [1]);
+		expect(up.length).toBe(BAR_COUNT);
+		expect(up[0]).toBeCloseTo(0.6, 5);
+		expect(up[1]).toBe(0);
+		const down = smoothBarLevels([1], []);
+		expect(down.length).toBe(BAR_COUNT);
+		expect(down[0]).toBeCloseTo(0.78, 5);
+		expect(smoothBarLevels(up, [1])).toEqual(smoothBarLevels(up, [1]));
+		expect(smoothBarLevels(up, [1])[0]).toBeGreaterThan(up[0]);
 	});
 });
 
@@ -421,12 +418,12 @@ describe("audio and text helpers", () => {
 describe("widget render", () => {
 	test("recording header and 24 bar glyphs", () => {
 		const rec = renderSttWidget({ mode: "recording", levels: [0, 0.25, 0.5, 0.75, 1], seconds: 3 });
-		expect(rec[0]).toBe("● REC 0:03  Esc to stop");
+		expect(rec[0]).toBe("● REC 0:03  ctrl+space stop · Esc cancel");
 		expect(rec[1].length).toBe(24);
 		expect(rec[1]).toContain(" ▂▅▇█");
 		expect(rec[1].trim()).toBe("▂▅▇█");
 		expect(renderSttWidget({ mode: "recording", levels: [], seconds: 65 })[0]).toBe(
-			"● REC 1:05  Esc to stop",
+			"● REC 1:05  ctrl+space stop · Esc cancel",
 		);
 	});
 
@@ -519,80 +516,36 @@ describe("transcribeWav", () => {
 });
 
 describe("extension wiring", () => {
-	test("non-tui session ignores registration", async () => {
+	test("non-tui session ignores registration and registers no input listener", async () => {
 		const h = makeHarness({ mode: "rpc" });
 		await h.start();
-		expect(h.editor()).toBeUndefined();
+		expect(h.listeners()).toBe(0);
+		expect(h.input("\x00")).toBeUndefined();
 		expect(h.statuses["ordo-stt"]).toBeUndefined();
 		expect(h.widgets.size).toBe(0);
 	});
 
-	test("tui session registers custom editor, status, and widget; non-Esc passes through", async () => {
+	test("tui session registers one global input listener; unrelated keys pass through; shutdown unsubscribes", async () => {
 		const t = makeTempScripts();
 		try {
 			const h = makeHarness({
 				env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
 			});
-			const ed = await h.start();
-			expect(ed).toBeDefined();
-			expect(ed instanceof FakeCustomEditor).toBe(true);
-			ed.handleInput("x");
-			expect(ed.superCalls).toEqual(["x"]);
+			await h.start();
+			expect(h.listeners()).toBe(1);
+			expect(h.input("x")).toBeUndefined();
+			expect(h.input("\x1b[27;3u")).toBeUndefined();
 			expect(h.statuses["ordo-stt"]).toBeUndefined();
+			expect(h.widgets.size).toBe(0);
 			h.shutdown();
+			expect(h.listeners()).toBe(0);
+			expect(h.input("\x00")).toBeUndefined();
 		} finally {
 			t.cleanup();
 		}
 	});
 
-	test("autocomplete showing passes Esc straight through without arming", async () => {
-		const t = makeTempScripts();
-		try {
-			const h = makeHarness({
-				env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
-			});
-			const ed = await h.start();
-			ed.autocomplete = true;
-			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual(["\x1b"]);
-			expect(h.widgets.size).toBe(0);
-			ed.autocomplete = false;
-			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual(["\x1b"]);
-			h.advanceTimers(DOUBLE_MS);
-			expect(ed.superCalls).toEqual(["\x1b", "\x1b"]);
-			expect(h.widgets.size).toBe(0);
-			h.shutdown();
-		} finally {
-			t.cleanup();
-		}
-	});
-
-	test("autocomplete showing passes Kitty Esc straight through without arming", async () => {
-		const t = makeTempScripts();
-		try {
-			const h = makeHarness({
-				env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
-			});
-			const ed = await h.start();
-			ed.autocomplete = true;
-			ed.handleInput("\x1b[27u");
-			ed.handleInput("\x1b[27;3u");
-			expect(ed.superCalls).toEqual(["\x1b[27u", "\x1b[27;3u"]);
-			expect(h.widgets.size).toBe(0);
-			ed.autocomplete = false;
-			ed.handleInput("\x1b[27u");
-			expect(ed.superCalls).toEqual(["\x1b[27u", "\x1b[27;3u"]);
-			h.advanceTimers(DOUBLE_MS);
-			expect(ed.superCalls).toEqual(["\x1b[27u", "\x1b[27;3u", "\x1b[27u"]);
-			expect(h.widgets.size).toBe(0);
-			h.shutdown();
-		} finally {
-			t.cleanup();
-		}
-	});
-
-	test("double-Esc starts recording, shows REC widget, Esc stops and inserts transcript", async () => {
+	test("ctrl+space starts recording with no editor focused, shows REC widget, ctrl+space stops and inserts transcript", async () => {
 		const t = makeTempScripts();
 		let clock = 1000;
 		const h = makeHarness({
@@ -601,19 +554,15 @@ describe("extension wiring", () => {
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual([]);
-			clock += 200;
-			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual([]);
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			expect(h.widgetOptions()).toEqual({ placement: "belowEditor" });
-			expect(h.renderWidget()[0]).toContain("● REC 0:00  Esc to stop");
+			expect(h.renderWidget()[0]).toContain("● REC 0:00  ctrl+space stop · Esc cancel");
 			expect(h.tui.renders).toBeGreaterThan(0);
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
 			clock += 1000;
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.renderWidget()).toEqual(["✓ inserted 11 chars: hello world"]);
 			expect(h.statuses["ordo-stt"]).toBeUndefined();
@@ -625,7 +574,7 @@ describe("extension wiring", () => {
 		}
 	});
 
-	test("Kitty double-Esc starts recording, Kitty Esc stops and inserts transcript", async () => {
+	test("Kitty ctrl+space starts recording, Kitty ctrl+space stops and inserts transcript", async () => {
 		const t = makeTempScripts();
 		let clock = 1000;
 		const h = makeHarness({
@@ -634,22 +583,15 @@ describe("extension wiring", () => {
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b[27u");
-			expect(ed.superCalls).toEqual([]);
-			clock += 200;
-			ed.handleInput("\x1b[27u");
-			expect(ed.superCalls).toEqual([]);
-			expect(h.statuses["ordo-stt"]).toBeUndefined();
+			await h.start();
+			expect(h.input("\x1b[32;5u")).toEqual({ consume: true });
 			expect(h.widgetOptions()).toEqual({ placement: "belowEditor" });
-			expect(h.renderWidget()[0]).toContain("● REC 0:00  Esc to stop");
-			expect(h.tui.renders).toBeGreaterThan(0);
+			expect(h.renderWidget()[0]).toContain("● REC 0:00  ctrl+space stop · Esc cancel");
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
 			clock += 1000;
-			ed.handleInput("\x1b[27u");
+			expect(h.input("\x1b[32;5:1u")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.renderWidget()).toEqual(["✓ inserted 11 chars: hello world"]);
-			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			expect(h.editorText()).toBe("prefix hello world");
 		} finally {
 			h.shutdown();
@@ -657,7 +599,7 @@ describe("extension wiring", () => {
 		}
 	});
 
-	test("Kitty modifier and release Esc forms forward without arming or starting", async () => {
+	test("modifyOtherKeys ctrl+space starts and stops recording", async () => {
 		const t = makeTempScripts();
 		let clock = 1000;
 		const h = makeHarness({
@@ -665,31 +607,136 @@ describe("extension wiring", () => {
 			now: () => clock,
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b[27;3u");
-			ed.handleInput("\x1b[27;3u");
-			ed.handleInput("\x1b[27;1:3u");
-			ed.handleInput("\x1b[27;1:3u");
-			expect(ed.superCalls).toEqual(["\x1b[27;3u", "\x1b[27;3u", "\x1b[27;1:3u", "\x1b[27;1:3u"]);
-			expect(h.widgets.size).toBe(0);
-			expect(h.statuses["ordo-stt"]).toBeUndefined();
-			ed.handleInput("\x1b[27u");
-			expect(ed.superCalls).toEqual(["\x1b[27;3u", "\x1b[27;3u", "\x1b[27;1:3u", "\x1b[27;1:3u"]);
-			expect(h.widgets.size).toBe(0);
-			ed.handleInput("\x1b[27u");
-			expect(ed.superCalls).toEqual(["\x1b[27;3u", "\x1b[27;3u", "\x1b[27;1:3u", "\x1b[27;1:3u"]);
-			expect(h.widgets.size).toBe(1);
+			await h.start();
+			expect(h.input("\x1b[27;5;32~")).toEqual({ consume: true });
 			expect(h.renderWidget()[0]).toContain("● REC");
-			expect(h.statuses["ordo-stt"]).toBeUndefined();
+			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
+			expect(h.input("\x1b[27;5;32~")).toEqual({ consume: true });
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.editorText()).toBe("hello world");
 		} finally {
 			h.shutdown();
 			t.cleanup();
 		}
 	});
 
-	test("351ms gap forwards both Escs; trailing Esc in suppress window ignored", async () => {
+	test("double-Esc no longer starts recording; both unconsumed and no widget", async () => {
+		const t = makeTempScripts();
+		const h = makeHarness({
+			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
+			now: () => 1000,
+		});
+		try {
+			await h.start();
+			expect(h.input("\x1b")).toBeUndefined();
+			expect(h.input("\x1b")).toBeUndefined();
+			expect(h.input("\x1b[27u")).toBeUndefined();
+			expect(h.input("\x1b[27u")).toBeUndefined();
+			expect(h.widgets.size).toBe(0);
+			expect(h.renderWidget()).toEqual([]);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("Esc while recording cancels: consumed, widget gone, restores base+suffix, no whisper", async () => {
 		const t = makeTempScripts();
 		let clock = 1000;
+		let whisperSpawns = 0;
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperMarker,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => clock,
+			text: "prefix ",
+			spawn: (...args: any[]) => {
+				if (args[0] === t.whisperMarker) whisperSpawns++;
+				return (realSpawn as any)(...args);
+			},
+		});
+		try {
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => h.editorText().includes("rough words"), "live partial");
+			expect(whisperSpawns).toBeGreaterThan(0);
+			h.ctx.ui.setEditorText(h.editorText() + "!");
+			expect(h.editorText()).toBe("prefix rough words!");
+			const spawnsBeforeCancel = whisperSpawns;
+			expect(h.input("\x1b")).toEqual({ consume: true });
+			expect(h.editorText()).toBe("prefix !");
+			expect(h.widgets.size).toBe(0);
+			expect(h.renderWidget()).toEqual([]);
+			await sleep(100);
+			expect(h.editorText()).toBe("prefix !");
+			expect(whisperSpawns).toBe(spawnsBeforeCancel);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("Esc is not consumed in idle, result, error, or transcribing modes", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		try {
+			const idle = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
+				now: () => clock,
+			});
+			await idle.start();
+			expect(idle.input("\x1b")).toBeUndefined();
+			expect(idle.input("\x1b[27u")).toBeUndefined();
+			expect(idle.widgets.size).toBe(0);
+			idle.shutdown();
+
+			const h = makeHarness({
+				env: {
+					PATH: "",
+					ORDO_STT_CAPTURE_BIN: t.capture,
+					ORDO_STT_BIN: t.whisperDelayed,
+					ORDO_STT_MODEL: t.model,
+				},
+				now: () => clock,
+			});
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
+			expect(h.input("\x00")).toEqual({ consume: true });
+			expect(h.renderWidget()).toEqual(["… transcribing"]);
+			expect(h.input("\x1b")).toBeUndefined();
+			expect(h.input("\x1b[27u")).toBeUndefined();
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.input("\x1b")).toBeUndefined();
+			expect(h.input("\x1b[27u")).toBeUndefined();
+			h.shutdown();
+
+			const err = makeHarness({
+				env: {
+					PATH: "",
+					ORDO_STT_CAPTURE_BIN: join(t.dir, "missing-parec"),
+					ORDO_STT_BIN: t.whisperOk,
+					ORDO_STT_MODEL: t.model,
+				},
+				now: () => clock,
+			});
+			await err.start();
+			expect(err.input("\x00")).toEqual({ consume: true });
+			expect(err.renderWidget()[0]).toContain("✗ stt:");
+			expect(err.input("\x1b")).toBeUndefined();
+			err.shutdown();
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("ctrl+space while transcribing is consumed and ignored", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		let captureSpawns = 0;
 		const h = makeHarness({
 			env: {
 				PATH: "",
@@ -698,38 +745,62 @@ describe("extension wiring", () => {
 				ORDO_STT_MODEL: t.model,
 			},
 			now: () => clock,
+			spawn: (...args: any[]) => {
+				if (args[0] === t.capture) captureSpawns++;
+				return (realSpawn as any)(...args);
+			},
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual([]);
-			clock += 351;
-			h.advanceTimers(351);
-			expect(ed.superCalls).toEqual(["\x1b"]);
-			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual(["\x1b"]);
-			h.advanceTimers(DOUBLE_MS);
-			expect(ed.superCalls).toEqual(["\x1b", "\x1b"]);
-			expect(h.widgets.size).toBe(0);
-			// second Esc within 350ms of the previous arms then starts? no: previous was forwarded
-			clock += 100;
-			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual(["\x1b", "\x1b"]);
-			expect(h.renderWidget()[0]).toContain("● REC");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
-			clock += 100;
-			ed.handleInput("\x1b");
-			// now transcribing (suppressUntil = clock + 350), Esc ignored
-			const callsBefore = ed.superCalls.length;
-			clock += 100;
-			ed.handleInput("\x1b");
-			expect(ed.superCalls.length).toBe(callsBefore);
+			expect(h.input("\x00")).toEqual({ consume: true });
 			expect(h.renderWidget()).toEqual(["… transcribing"]);
-			await waitFor(() => h.editorText() === "delayed words", "delayed transcript");
+			const before = captureSpawns;
+			expect(h.input("\x00")).toEqual({ consume: true });
+			expect(captureSpawns).toBe(before);
+			expect(h.renderWidget()).toEqual(["… transcribing"]);
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.editorText()).toBe("delayed words");
-			// result mode but still inside the 350ms suppress window (clock frozen at stop+100)
-			ed.handleInput("\x1b");
-			expect(ed.superCalls.length).toBe(callsBefore);
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("ctrl+space starts a new recording from result and error states", async () => {
+		const t = makeTempScripts();
+		let clock = 1000;
+		const h = makeHarness({
+			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
+			now: () => clock,
+		});
+		try {
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.input("\x00")).toEqual({ consume: true });
+			expect(h.renderWidget()[0]).toContain("● REC");
+			expect(h.input("\x1b")).toEqual({ consume: true });
+			expect(h.renderWidget()).toEqual([]);
+
+			const err = makeHarness({
+				env: {
+					PATH: "",
+					ORDO_STT_CAPTURE_BIN: join(t.dir, "missing-parec"),
+					ORDO_STT_BIN: t.whisperOk,
+					ORDO_STT_MODEL: t.model,
+				},
+				now: () => clock,
+			});
+			await err.start();
+			expect(err.input("\x00")).toEqual({ consume: true });
+			expect(err.renderWidget()[0]).toContain("✗ stt:");
+			expect(err.input("\x00")).toEqual({ consume: true });
+			expect(err.renderWidget()[0]).toContain("✗ stt:");
+			err.shutdown();
 		} finally {
 			h.shutdown();
 			t.cleanup();
@@ -749,9 +820,8 @@ describe("extension wiring", () => {
 				},
 				now: () => clock,
 			});
-			const e1 = await captureCase.start();
-			e1.handleInput("\x1b");
-			e1.handleInput("\x1b");
+			await captureCase.start();
+			expect(captureCase.input("\x00")).toEqual({ consume: true });
 			expect(captureCase.statuses["ordo-stt"]).toBeUndefined();
 			expect(captureCase.renderWidget()).toEqual([
 				`✗ stt: capture command not found: ${join(t.dir, "missing-parec")}`,
@@ -767,9 +837,8 @@ describe("extension wiring", () => {
 				},
 				now: () => clock,
 			});
-			const e2 = await binCase.start();
-			e2.handleInput("\x1b");
-			e2.handleInput("\x1b");
+			await binCase.start();
+			expect(binCase.input("\x00")).toEqual({ consume: true });
 			expect(binCase.statuses["ordo-stt"]).toBeUndefined();
 			expect(binCase.renderWidget()).toEqual([
 				`✗ stt: missing whisper-cli at ${join(t.dir, "missing-whisper")}`,
@@ -785,9 +854,8 @@ describe("extension wiring", () => {
 				},
 				now: () => clock,
 			});
-			const e3 = await modelCase.start();
-			e3.handleInput("\x1b");
-			e3.handleInput("\x1b");
+			await modelCase.start();
+			expect(modelCase.input("\x00")).toEqual({ consume: true });
 			expect(modelCase.statuses["ordo-stt"]).toBeUndefined();
 			expect(modelCase.renderWidget()).toEqual([
 				`✗ stt: missing model at ${join(t.dir, "missing-model.bin")}`,
@@ -811,11 +879,10 @@ describe("extension wiring", () => {
 			now: () => clock,
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			expect(h.renderWidget()[0]).toContain("● REC");
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
 			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			expect(h.renderWidget()).toEqual(["✗ stt: no audio captured"]);
@@ -839,11 +906,10 @@ describe("extension wiring", () => {
 			now: () => clock,
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
 			expect(h.statuses["ordo-stt"]).toBeUndefined();
 			expect(h.renderWidget()).toEqual(["✗ stt: whisper-cli exited 3: model load failed"]);
@@ -868,9 +934,8 @@ describe("extension wiring", () => {
 			},
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			expect(spawned).toBeDefined();
 			const pid = spawned.pid;
 			h.shutdown();
@@ -901,11 +966,10 @@ describe("extension wiring", () => {
 			},
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => whisperChild?.pid !== undefined, "transcribe child spawned");
 			const pid = whisperChild.pid;
 			h.shutdown();
@@ -972,12 +1036,13 @@ echo "ok"
 			now: () => clock,
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			ed.handleInput("\x1b");
-			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length === 3, "three 3200-byte windows");
-			expect(h.renderWidget()[1].trim()).toBe("▅▂█");
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => {
+				const bars = (h.renderWidget()[1] ?? "").trim();
+				return bars.length === 3 && new Set(bars).size > 1;
+			}, "three non-flat 3200-byte window bars");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.editorText()).toBe("ok");
 			const seen = readFileSync(seenWav);
@@ -990,7 +1055,7 @@ echo "ok"
 		}
 	});
 
-	test("recording shows live partial in editor before Esc and refines without duplication", async () => {
+	test("recording shows live partial in editor before stop and refines without duplication", async () => {
 		const t = makeTempScripts();
 		let clock = 1000;
 		const h = makeHarness({
@@ -1004,10 +1069,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => h.editorText().includes("rough words"), "live partial in editor");
 			expect(h.renderWidget()[0]).toContain("● REC");
 			expect(h.renderWidget()[2]).toContain("rough words");
@@ -1020,7 +1083,7 @@ echo "ok"
 		}
 	});
 
-	test("single Esc runs final pass and replaces live text with clean words", async () => {
+	test("ctrl+space stop runs final pass and replaces live text with clean words", async () => {
 		const t = makeTempScripts();
 		let clock = 1000;
 		const h = makeHarness({
@@ -1034,12 +1097,10 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => h.editorText().includes("rough words"), "live partial in editor");
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.editorText()).toBe("prefix clean final words");
 			expect(h.editorText()).not.toContain("rough");
@@ -1058,16 +1119,14 @@ echo "ok"
 			now: () => clock,
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			expect(h.renderWidget()[0]).toContain("● REC");
 			expect(h.widgetOptions()).toEqual({ placement: "belowEditor" });
 			expect(h.widgets.size).toBe(1);
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
 			clock += 100;
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.statusHistory.filter(([, v]) => v !== undefined)).toEqual([]);
 			expect(h.statuses["ordo-stt"]).toBeUndefined();
@@ -1091,10 +1150,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => h.editorText().includes("rough words"), "first live partial");
 			h.ctx.ui.setEditorText("my own text");
 			await waitFor(() => h.editorText() !== "my own text", "next partial after typing");
@@ -1121,10 +1178,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(
 				() => h.editorText() === `prefix w${COMMIT_CHUNKS} w${COMMIT_TAIL_CHUNKS}`,
 				"commit then remainder",
@@ -1150,144 +1205,6 @@ echo "ok"
 		expect(chooseCommitCut(Array(n - 1).fill(0.5))).toBeNull();
 	});
 
-	test("double-Esc while generating starts recording and forwards neither Esc", async () => {
-		const t = makeTempScripts();
-		try {
-			{
-				let clock = 1000;
-				const h = makeHarness({
-					env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
-					now: () => clock,
-				});
-				const ed = await h.start();
-				try {
-					ed.handleInput("\x1b");
-					expect(ed.superCalls).toEqual([]);
-					clock += 200;
-					ed.handleInput("\x1b");
-					expect(ed.superCalls).toEqual([]);
-					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
-					h.advanceTimers(DOUBLE_MS + 100);
-					expect(ed.superCalls).toEqual([]);
-					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
-				} finally {
-					h.shutdown();
-				}
-			}
-			{
-				let clock = 1000;
-				const h = makeHarness({
-					env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
-					now: () => clock,
-				});
-				const ed = await h.start();
-				try {
-					ed.handleInput("\x1b");
-					clock += 200;
-					ed.handleInput("\x1b");
-					await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
-					ed.handleInput("\x1b");
-					await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
-					const before = [...ed.superCalls];
-					expect(before).toEqual([]);
-					clock += DOUBLE_MS + 1;
-					ed.handleInput("\x1b");
-					expect(ed.superCalls).toEqual(before);
-					clock += 100;
-					ed.handleInput("\x1b");
-					expect(ed.superCalls).toEqual(before);
-					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
-					h.advanceTimers(DOUBLE_MS + 100);
-					expect(ed.superCalls).toEqual(before);
-					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
-				} finally {
-					h.shutdown();
-				}
-			}
-			{
-				let clock = 1000;
-				const h = makeHarness({
-					env: {
-						PATH: "",
-						ORDO_STT_CAPTURE_BIN: t.captureEmpty,
-						ORDO_STT_BIN: t.whisperOk,
-						ORDO_STT_MODEL: t.model,
-					},
-					now: () => clock,
-				});
-				const ed = await h.start();
-				try {
-					ed.handleInput("\x1b");
-					clock += 200;
-					ed.handleInput("\x1b");
-					ed.handleInput("\x1b");
-					await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
-					const before = [...ed.superCalls];
-					expect(before).toEqual([]);
-					clock += DOUBLE_MS + 1;
-					ed.handleInput("\x1b");
-					expect(ed.superCalls).toEqual(before);
-					clock += 100;
-					ed.handleInput("\x1b");
-					expect(ed.superCalls).toEqual(before);
-					expect(h.renderWidget()[0].startsWith("● REC")).toBe(true);
-				} finally {
-					h.shutdown();
-				}
-			}
-		} finally {
-			t.cleanup();
-		}
-	});
-
-	test("single Esc still pauses generation once after the hold window", async () => {
-		const t = makeTempScripts();
-		let clock = 1000;
-		const h = makeHarness({
-			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
-			now: () => clock,
-		});
-		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual([]);
-			h.advanceTimers(DOUBLE_MS - 1);
-			expect(ed.superCalls).toEqual([]);
-			expect(h.widgets.size).toBe(0);
-			h.advanceTimers(1);
-			expect(ed.superCalls).toEqual(["\x1b"]);
-			h.advanceTimers(DOUBLE_MS * 2);
-			expect(ed.superCalls).toEqual(["\x1b"]);
-			expect(h.widgets.size).toBe(0);
-		} finally {
-			h.shutdown();
-			t.cleanup();
-		}
-	});
-
-	test("non-Esc key while Esc held flushes Esc first then the key, no recording", async () => {
-		const t = makeTempScripts();
-		let clock = 1000;
-		const h = makeHarness({
-			env: { PATH: "", ORDO_STT_CAPTURE_BIN: t.capture, ORDO_STT_BIN: t.whisperOk, ORDO_STT_MODEL: t.model },
-			now: () => clock,
-		});
-		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			expect(ed.superCalls).toEqual([]);
-			ed.handleInput("x");
-			expect(ed.superCalls).toEqual(["\x1b", "x"]);
-			h.advanceTimers(DOUBLE_MS * 2);
-			expect(ed.superCalls).toEqual(["\x1b", "x"]);
-			expect(h.widgets.size).toBe(0);
-			expect(h.statuses["ordo-stt"]).toBeUndefined();
-		} finally {
-			h.shutdown();
-			t.cleanup();
-		}
-	});
-
 	test("final pass failure after a partial retains live text and preserves typed suffix", async () => {
 		const t = makeTempScripts();
 		let clock = 1000;
@@ -1302,13 +1219,11 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => h.editorText().includes("rough words"), "live partial");
 			h.ctx.ui.setEditorText(h.editorText() + "!");
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.renderWidget()).toEqual(["✓ inserted 11 chars: rough words"]);
 			expect(h.editorText()).toBe("prefix rough words!");
@@ -1329,12 +1244,10 @@ echo "ok"
 			now: () => clock,
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
 			expect(h.renderWidget()).toEqual(["✗ stt: whisper-cli exited 3: model load failed"]);
 			expect(h.editorText()).toBe("");
@@ -1353,15 +1266,13 @@ echo "ok"
 		});
 		const realSetTimeout = globalThis.setTimeout;
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[1] ?? "").trim().length > 0, "capture levels");
 			// Scale only the final-pass timeout down so the bound is proven without a 15 s wait.
 			globalThis.setTimeout = ((fn: (...a: any[]) => void, ms?: number, ...args: any[]) =>
 				realSetTimeout(fn, ms === FINAL_TIMEOUT_MS ? 40 : ms, ...args)) as any;
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✗"), "error state");
 			globalThis.setTimeout = realSetTimeout;
 			expect(h.renderWidget()).toEqual([`✗ stt: whisper-cli timed out after ${FINAL_TIMEOUT_MS} ms`]);
@@ -1386,10 +1297,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
 			const first = h.editorText();
 			await waitFor(() => h.editorText() !== first && /^prefix part\d+$/.test(h.editorText()), "refined partial");
@@ -1416,10 +1325,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
 			const shown = h.editorText();
 			h.ctx.ui.setEditorText(shown + "!");
@@ -1447,12 +1354,10 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => h.editorText().includes("rough words"), "live partial");
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			h.ctx.ui.setEditorText(h.editorText() + "!");
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.editorText()).toBe("prefix clean final words!");
@@ -1478,10 +1383,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
 			const edited = h.editorText().replace("prefix", "preXfix");
 			h.ctx.ui.setEditorText(edited);
@@ -1490,7 +1393,7 @@ echo "ok"
 				"partial after base edit",
 			);
 			expect(h.editorText().split("part").length - 1).toBe(1);
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(/^preXfix part\d+$/.test(h.editorText())).toBe(true);
 			expect(h.editorText().split("part").length - 1).toBe(1);
@@ -1515,10 +1418,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
 			const shown = h.editorText();
 			h.ctx.ui.setEditorText(shown + "!");
@@ -1535,7 +1436,7 @@ echo "ok"
 			);
 			expect(h.editorText()).not.toContain("!");
 			expect(h.editorText().split("part").length - 1).toBe(1);
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(/^prefix part\d+$/.test(h.editorText())).toBe(true);
 			expect(h.editorText()).not.toContain("!");
@@ -1560,10 +1461,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
 			const original = h.editorText();
 			const midEdit = original.replace("part", "parX");
@@ -1602,10 +1501,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => h.editorText() === `prefix w${COMMIT_CHUNKS}`, "first commit");
 			writeFileSync(t.regrowTrigger, "go");
 			await waitFor(
@@ -1632,10 +1529,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
 			const combined = h.editorText().replace("prefix", "preXfix") + "!";
 			h.ctx.ui.setEditorText(combined);
@@ -1646,7 +1541,7 @@ echo "ok"
 			expect(h.editorText().split("part").length - 1).toBe(1);
 			expect(h.editorText().split("!").length - 1).toBe(1);
 			expect(h.editorText()).not.toContain("prefix");
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(/^preXfix part\d+!$/.test(h.editorText())).toBe(true);
 			expect(h.editorText().split("part").length - 1).toBe(1);
@@ -1672,10 +1567,8 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => /^prefix part\d+$/.test(h.editorText()), "first partial");
 			const shown = h.editorText();
 			h.ctx.ui.setEditorText(shown + "!");
@@ -1692,7 +1585,7 @@ echo "ok"
 			expect(h.editorText()).not.toContain("parX");
 			expect(h.editorText().split("part").length - 1).toBe(1);
 			expect(h.editorText().endsWith("!?")).toBe(true);
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(/^prefix part\d+!\?$/.test(h.editorText())).toBe(true);
 			expect(h.editorText()).not.toContain("parX");
@@ -1718,12 +1611,10 @@ echo "ok"
 			text: "prefix",
 		});
 		try {
-			const ed = await h.start();
-			ed.handleInput("\x1b");
-			clock += 200;
-			ed.handleInput("\x1b");
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => h.editorText().includes("rough words"), "live partial");
-			ed.handleInput("\x1b");
+			expect(h.input("\x00")).toEqual({ consume: true });
 			h.ctx.ui.setEditorText(h.editorText().replace("prefix", "preXfix") + "!");
 			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
 			expect(h.editorText()).toBe("preXfix clean final words!");
