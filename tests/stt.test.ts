@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { spawn as realSpawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import sttExtension, {
 	appendTranscript,
 	BAR_ATTACK,
@@ -14,6 +15,7 @@ import sttExtension, {
 	FINAL_TIMEOUT_MS,
 	isCtrlSpaceKey,
 	makeWav,
+	PARTIAL_TIMEOUT_MS,
 	pcmRms,
 	renderSttWidget,
 	resolveSttPaths,
@@ -104,7 +106,7 @@ function makeHarness(opts: HarnessOpts = {}) {
 		}
 	};
 	sttExtension(pi, {
-		env: opts.env ?? { PATH: "" },
+		env: { PATH: "", ORDO_STT_SERVER_BIN: "/nonexistent/whisper-server", ...(opts.env ?? {}) },
 		now: opts.now,
 		spawn: opts.spawn,
 		setTimer,
@@ -215,7 +217,7 @@ while True:
 		`#!/usr/bin/env python3
 import struct, sys, time, signal
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
-sys.stdout.buffer.write(struct.pack("<1600h", *([2000] * 1600)) * 50)
+sys.stdout.buffer.write(struct.pack("<1600h", *([2000] * 1600)) * ${COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS})
 sys.stdout.buffer.flush()
 while True:
     time.sleep(0.1)
@@ -230,12 +232,12 @@ TRIGGER = ${JSON.stringify(regrowTrigger)}
 signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
 chunk = struct.pack("<1600h", *([2000] * 1600))
 out = sys.stdout.buffer
-for _ in range(50):
+for _ in range(${COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS}):
     out.write(chunk)
     out.flush()
 while not os.path.exists(TRIGGER):
     time.sleep(0.05)
-for _ in range(40):
+for _ in range(${COMMIT_CHUNKS}):
     out.write(chunk)
     out.flush()
 while True:
@@ -313,6 +315,93 @@ fi
 		model,
 		cleanup,
 	};
+}
+
+function makeFakeSttServer(
+	t: ReturnType<typeof makeTempScripts>,
+	name: string,
+	opts: { exitTrigger: string; fail500Trigger: string; bindTrigger?: string; hangTrigger?: string },
+): string {
+	return t.write(
+		name,
+		`#!/usr/bin/env python3
+import json, os, socket, sys, threading, time
+sock_path = None
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--host" and i + 1 < len(args):
+        sock_path = args[i + 1]
+if not sock_path:
+    sys.exit(2)
+EXIT_TRIGGER = ${JSON.stringify(opts.exitTrigger)}
+FAIL500_TRIGGER = ${JSON.stringify(opts.fail500Trigger)}
+BIND_TRIGGER = ${JSON.stringify(opts.bindTrigger ?? "")}
+HANG_TRIGGER = ${JSON.stringify(opts.hangTrigger ?? "")}
+if BIND_TRIGGER:
+    while not os.path.exists(BIND_TRIGGER):
+        time.sleep(0.05)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+srv.settimeout(0.05)
+def handle(conn):
+    try:
+        conn.settimeout(1.0)
+        data = b""
+        while b"\\r\\n\\r\\n" not in data:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            conn.close()
+            return
+        head, _, rest = data.partition(b"\\r\\n\\r\\n")
+        length = 0
+        for line in head.split(b"\\r\\n"):
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":", 1)[1].strip())
+        body = rest
+        while len(body) < length:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            body += chunk
+        if HANG_TRIGGER and os.path.exists(HANG_TRIGGER):
+            try:
+                open(HANG_TRIGGER + ".hit", "w").close()
+            except Exception:
+                pass
+            while not os.path.exists(EXIT_TRIGGER):
+                time.sleep(0.05)
+            os._exit(1)
+        if os.path.exists(FAIL500_TRIGGER):
+            try:
+                os.remove(FAIL500_TRIGGER)
+            except Exception:
+                pass
+            payload = b"boom"
+            conn.sendall(b"HTTP/1.1 500 Internal Server Error\\r\\nContent-Type: text/plain\\r\\nContent-Length: " + str(len(payload)).encode() + b"\\r\\nConnection: close\\r\\n\\r\\n" + payload)
+        else:
+            payload = json.dumps({"text": "server words\\n"}).encode()
+            conn.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: " + str(len(payload)).encode() + b"\\r\\nConnection: close\\r\\n\\r\\n" + payload)
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+while True:
+    if os.path.exists(EXIT_TRIGGER):
+        os._exit(1)
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        continue
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+`,
+	);
 }
 
 describe("ctrl+space key detection", () => {
@@ -412,6 +501,70 @@ describe("audio and text helpers", () => {
 		expect(appendTranscript("hello", "")).toBe("hello");
 	});
 
+	test("partial cadence is warm-server speed", async () => {
+		const t = makeTempScripts();
+		const sock = join(t.dir, "cadence.sock");
+		const delayMs = 1500;
+		const cliMarker = join(t.dir, "slow-cli.spawned");
+		const slowCli = t.write("fake-slow-cli", `#!/bin/sh\nprintf x > ${JSON.stringify(cliMarker)}\nexec sleep 10\n`);
+		const requestTimes: number[] = [];
+		const sockets = new Set<any>();
+		const server = createServer((req, res) => {
+			sockets.add(req.socket);
+			req.socket.on("close", () => sockets.delete(req.socket));
+			req.resume();
+			req.on("end", () => {
+				const index = requestTimes.length;
+				requestTimes.push(Date.now());
+				if (index === 0) {
+					setTimeout(() => {
+						res.writeHead(200, { "Content-Type": "application/json" });
+						res.end(JSON.stringify({ text: "warm words\n" }));
+					}, delayMs);
+				}
+			});
+		});
+		await new Promise<void>((r) => server.listen(sock, r));
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: slowCli,
+				ORDO_STT_MODEL: t.model,
+				ORDO_STT_SERVER_SOCKET: sock,
+			},
+			now: () => 1000,
+			text: "prefix",
+		});
+		try {
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => requestTimes.length >= 1, "first delayed server request", 5000);
+			await waitFor(() => h.editorText().includes("warm words"), "delayed server partial within budget", 8000);
+			const elapsed = Date.now() - requestTimes[0];
+			expect(elapsed).toBeGreaterThanOrEqual(delayMs - 100);
+			expect(elapsed).toBeLessThan(PARTIAL_TIMEOUT_MS);
+			expect(h.editorText()).toBe("prefix warm words");
+			await waitFor(() => requestTimes.length >= 2, "second partial request", 4000);
+			await waitFor(() => requestTimes.length >= 3, "third partial after timeout", 9000);
+			const timeoutGap = requestTimes[2] - requestTimes[1];
+			expect(timeoutGap).toBeGreaterThanOrEqual(PARTIAL_TIMEOUT_MS - 500);
+			expect(timeoutGap).toBeLessThan(PARTIAL_TIMEOUT_MS + 3000);
+			expect(existsSync(cliMarker)).toBe(false);
+			expect(h.editorText()).toBe("prefix warm words");
+			expect(h.renderWidget()[0]).toContain("● REC");
+		} finally {
+			h.shutdown();
+			for (const s of sockets) {
+				try {
+					s.destroy();
+				} catch {}
+			}
+			await new Promise<void>((r) => server.close(() => r()));
+			t.cleanup();
+		}
+	}, 30000);
+
 	test("resolveSttPaths defaults and env overrides", () => {
 		const defaults = resolveSttPaths({});
 		expect(defaults.bin.endsWith("/.local/share/ordo-stt/bin/whisper-cli")).toBe(true);
@@ -422,7 +575,21 @@ describe("audio and text helpers", () => {
 			ORDO_STT_MODEL: "/x/model.bin",
 			ORDO_STT_CAPTURE_BIN: "/x/cap",
 		});
-		expect(over).toEqual({ bin: "/x/bin", model: "/x/model.bin", capture: "/x/cap" });
+		expect(over.bin).toBe("/x/bin");
+		expect(over.model).toBe("/x/model.bin");
+		expect(over.capture).toBe("/x/cap");
+	});
+
+	test("resolveSttPaths resolves whisper-server", () => {
+		const defaults = resolveSttPaths({});
+		expect(defaults.serverBin.endsWith("/.local/share/ordo-stt/bin/whisper-server")).toBe(true);
+		expect(defaults.serverSocket).toBe("");
+		const over = resolveSttPaths({
+			ORDO_STT_SERVER_BIN: "/x/whisper-server",
+			ORDO_STT_SERVER_SOCKET: "/x/stt.sock",
+		});
+		expect(over.serverBin).toBe("/x/whisper-server");
+		expect(over.serverSocket).toBe("/x/stt.sock");
 	});
 });
 
@@ -1209,6 +1376,433 @@ echo "ok"
 		}
 	});
 
+	test("server-backed partial updates editor", async () => {
+		const t = makeTempScripts();
+		const sock = join(t.dir, "server.sock");
+		let requests = 0;
+		const server = createServer((req, res) => {
+			req.resume();
+			req.on("end", () => {
+				requests++;
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ text: "server words\n" }));
+			});
+		});
+		await new Promise<void>((r) => server.listen(sock, r));
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: join(t.dir, "missing-whisper"),
+				ORDO_STT_MODEL: t.model,
+				ORDO_STT_SERVER_SOCKET: sock,
+			},
+			now: () => 1000,
+			text: "prefix",
+		});
+		try {
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => h.editorText().includes("server words"), "server partial in editor");
+			expect(h.editorText()).toBe("prefix server words");
+			expect(h.renderWidget()[0]).toContain("● REC");
+			expect(requests).toBeGreaterThan(0);
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(h.editorText()).toBe("prefix server words");
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
+		} finally {
+			h.shutdown();
+			await new Promise<void>((r) => server.close(() => r()));
+			t.cleanup();
+		}
+	});
+
+	test("server 500 or unavailable falls back to cli live text", async () => {
+		const t = makeTempScripts();
+		const failSock = join(t.dir, "fail.sock");
+		const failServer = createServer((req, res) => {
+			req.resume();
+			req.on("end", () => {
+				res.writeHead(500);
+				res.end("boom");
+			});
+		});
+		await new Promise<void>((r) => failServer.listen(failSock, r));
+		try {
+			for (const sock of [failSock, join(t.dir, "missing.sock")]) {
+				rmSync(join(t.dir, "stream.marker"), { force: true });
+				const h = makeHarness({
+					env: {
+						PATH: "",
+						ORDO_STT_CAPTURE_BIN: t.captureStream,
+						ORDO_STT_BIN: t.whisperMarker,
+						ORDO_STT_MODEL: t.model,
+						ORDO_STT_SERVER_SOCKET: sock,
+					},
+					now: () => 1000,
+					text: "prefix",
+				});
+				try {
+					await h.start();
+					expect(h.input("\x00")).toEqual({ consume: true });
+					await waitFor(() => h.editorText().includes("rough words"), "cli fallback partial");
+					expect(h.editorText()).toBe("prefix rough words");
+					expect(h.renderWidget()[0]).toContain("● REC");
+					expect(h.input("\x00")).toEqual({ consume: true });
+					await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "cli fallback result");
+					expect(h.editorText()).toBe("prefix clean final words");
+					expect(h.statuses["ordo-stt"]).toBeUndefined();
+				} finally {
+					h.shutdown();
+				}
+			}
+		} finally {
+			await new Promise<void>((r) => failServer.close(() => r()));
+			t.cleanup();
+		}
+	});
+
+	test("partial server requests cap audio_ctx while final keeps full context", async () => {
+		const t = makeTempScripts();
+		const sock = join(t.dir, "ctx.sock");
+		const bodies: string[] = [];
+		const server = createServer((req, res) => {
+			const chunks: Buffer[] = [];
+			req.on("data", (c: Buffer) => chunks.push(c));
+			req.on("end", () => {
+				bodies.push(Buffer.concat(chunks).toString("latin1"));
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ text: "server words\n" }));
+			});
+		});
+		await new Promise<void>((r) => server.listen(sock, r));
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: join(t.dir, "missing-whisper"),
+				ORDO_STT_MODEL: t.model,
+				ORDO_STT_SERVER_SOCKET: sock,
+			},
+			now: () => 1000,
+			text: "prefix",
+		});
+		try {
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => bodies.length >= 1, "partial server request");
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			expect(bodies.length).toBeGreaterThanOrEqual(2);
+			for (const body of bodies.slice(0, -1)) {
+				expect(body).toContain('name="audio_ctx"');
+				expect(body).toMatch(/name="audio_ctx"\r\n\r\n512\r\n/);
+			}
+			expect(bodies[bodies.length - 1]).not.toContain('name="audio_ctx"');
+		} finally {
+			h.shutdown();
+			await new Promise<void>((r) => server.close(() => r()));
+			t.cleanup();
+		}
+	});
+
+	test("cli partial pass caps audio_ctx while final cli pass keeps full context", async () => {
+		const t = makeTempScripts();
+		const logPath = join(t.dir, "argv.log");
+		const logger = t.write(
+			"fake-whisper-log",
+			`#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(logPath)}\necho "cli words"\n`,
+		);
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: logger,
+				ORDO_STT_MODEL: t.model,
+			},
+			now: () => 1000,
+			text: "prefix",
+		});
+		try {
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => h.editorText().includes("cli words"), "cli partial in editor");
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result state");
+			const invocations = readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean);
+			expect(invocations.length).toBeGreaterThanOrEqual(2);
+			for (const line of invocations.slice(0, -1)) expect(line).toContain("-ac 512");
+			expect(invocations[invocations.length - 1]).not.toContain("-ac");
+		} finally {
+			h.shutdown();
+			t.cleanup();
+		}
+	});
+
+	test("server no speech response does not disable server", async () => {
+		const t = makeTempScripts();
+		const sock = join(t.dir, "empty-speech.sock");
+		let requests = 0;
+		let cliSpawns = 0;
+		const server = createServer((req, res) => {
+			req.resume();
+			req.on("end", () => {
+				requests++;
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ text: requests <= 3 ? "" : "server alive\n" }));
+			});
+		});
+		await new Promise<void>((r) => server.listen(sock, r));
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: t.captureStream,
+				ORDO_STT_BIN: t.whisperMarker,
+				ORDO_STT_MODEL: t.model,
+				ORDO_STT_SERVER_SOCKET: sock,
+			},
+			now: () => 1000,
+			text: "prefix",
+			spawn: (...args: any[]) => {
+				if (args[0] === t.whisperMarker) cliSpawns++;
+				return (realSpawn as any)(...args);
+			},
+		});
+		try {
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => h.editorText().includes("server alive"), "server alive after empty 200s", 8000);
+			expect(requests).toBeGreaterThanOrEqual(4);
+			expect(cliSpawns).toBe(0);
+			expect(h.editorText()).toBe("prefix server alive");
+			expect(h.renderWidget()[0]).toContain("● REC");
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "no-speech result state");
+			expect(h.editorText()).toBe("prefix server alive");
+			expect(h.statuses["ordo-stt"]).toBeUndefined();
+		} finally {
+			h.shutdown();
+			await new Promise<void>((r) => server.close(() => r()));
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("starts recording cold: cli partial while server starts", async () => {
+		const t = makeTempScripts();
+		const bindTrigger = join(t.dir, "bind.trigger");
+		const exitTrigger = join(t.dir, "exit.trigger");
+		const failTrigger = join(t.dir, "fail.trigger");
+		const server = makeFakeSttServer(t, "fake-server-cold", {
+			bindTrigger,
+			exitTrigger,
+			fail500Trigger: failTrigger,
+		});
+		let spawned = 0;
+		let child: any;
+		let shutdown: (() => void) | undefined;
+		try {
+			const h = makeHarness({
+				env: {
+					PATH: "",
+					ORDO_STT_CAPTURE_BIN: t.captureStream,
+					ORDO_STT_BIN: t.whisperMarker,
+					ORDO_STT_MODEL: t.model,
+					ORDO_STT_SERVER_BIN: server,
+				},
+				now: () => 1000,
+				text: "prefix",
+				spawn: (...args: any[]) => {
+					if (args[0] === server) spawned++;
+					const c = (realSpawn as any)(...args);
+					if (args[0] === server) child = c;
+					return c;
+				},
+			});
+			shutdown = () => h.shutdown();
+			await h.start();
+			expect(spawned).toBe(0);
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => spawned === 1, "cold server spawned");
+			await waitFor(() => h.editorText().includes("rough words"), "cli partial during delayed start", 5000);
+			expect(h.editorText()).toBe("prefix rough words");
+			writeFileSync(bindTrigger, "bind");
+			await waitFor(() => h.editorText().includes("server words"), "server partial after readiness", 5000);
+			expect(h.editorText()).toBe("prefix server words");
+		} finally {
+			try {
+				shutdown?.();
+			} catch {}
+			if (typeof child?.pid === "number") {
+				try {
+					await waitFor(() => !alive(child.pid), "cold server child dead", 2000);
+				} catch {}
+			}
+			t.cleanup();
+		}
+	}, 20000);
+
+	test("server lifecycle spawns lazily, falls back, stops on failure and cleans up", async () => {
+		const t = makeTempScripts();
+		let shutdownA: (() => void) | undefined;
+		let shutdownB: (() => void) | undefined;
+		let childA: any;
+		let childB: any;
+		const spawnedPids = new Set<number>();
+		try {
+			const bindA = join(t.dir, "bindA.trigger");
+			const exitA = join(t.dir, "exitA.trigger");
+			const failA = join(t.dir, "failA.trigger");
+			const hangA = join(t.dir, "hangA.trigger");
+			const serverA = makeFakeSttServer(t, "fake-server-a", {
+				bindTrigger: bindA,
+				exitTrigger: exitA,
+				fail500Trigger: failA,
+				hangTrigger: hangA,
+			});
+			let spawnsA = 0;
+			let sockA = "";
+			const hA = makeHarness({
+				env: {
+					PATH: "",
+					ORDO_STT_CAPTURE_BIN: t.captureStream,
+					ORDO_STT_BIN: t.whisperMarker,
+					ORDO_STT_MODEL: t.model,
+					ORDO_STT_SERVER_BIN: serverA,
+				},
+				now: () => 1000,
+				text: "prefix",
+				spawn: (...args: any[]) => {
+					if (args[0] === serverA) {
+						spawnsA++;
+						const argv: string[] = args[1];
+						sockA = argv[argv.indexOf("--host") + 1];
+					}
+					const child = (realSpawn as any)(...args);
+					if (args[0] === serverA) childA = child;
+					if ((args[0] === serverA || args[0] === t.captureStream) && typeof child.pid === "number") {
+						spawnedPids.add(child.pid);
+					}
+					return child;
+				},
+			});
+			shutdownA = () => hA.shutdown();
+			await hA.start();
+			expect(spawnsA).toBe(0);
+			expect(hA.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => spawnsA === 1, "lazy server spawn on first recording");
+			await waitFor(() => (hA.renderWidget()[1] ?? "").trim().length > 0, "capture levels before stop");
+			expect(hA.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (hA.renderWidget()[0] ?? "").startsWith("✓ inserted"), "cli final while server starts", 4000);
+			expect(hA.editorText()).toBe("prefix clean final words");
+			rmSync(join(t.dir, "stream.marker"), { force: true });
+			hA.ctx.ui.setEditorText("prefix");
+			writeFileSync(bindA, "bind");
+			await waitFor(() => existsSync(sockA), "server socket bound inside private dir", 4000);
+			expect(hA.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => hA.editorText().includes("server words"), "server partial after readiness", 5000);
+			expect(hA.editorText()).toBe("prefix server words");
+			expect(spawnsA).toBe(1);
+			const dirA = dirname(sockA);
+			expect(existsSync(dirA)).toBe(true);
+			expect(statSync(dirA).mode & 0o777).toBe(0o700);
+			writeFileSync(hangA, "hang");
+			await waitFor(() => existsSync(hangA + ".hit"), "server hung mid-response", 4000);
+			const exitAt = Date.now();
+			writeFileSync(exitA, "exit");
+			await waitFor(() => !alive(childA.pid), "server child exited mid-response", 3000);
+			await waitFor(() => !existsSync(dirA), "private socket dir removed after exit", 3000);
+			await waitFor(() => hA.editorText().includes("rough words"), "cli fallback after mid-response exit", 3000);
+			expect(hA.editorText()).toBe("prefix rough words");
+			expect(Date.now() - exitAt).toBeLessThan(2500);
+			expect(hA.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (hA.renderWidget()[0] ?? "").startsWith("✓ inserted"), "cli result after exit", 4000);
+			expect(hA.editorText()).toBe("prefix clean final words");
+			hA.shutdown();
+
+			const exitB = join(t.dir, "exitB.trigger");
+			const failB = join(t.dir, "failB.trigger");
+			const hangB = join(t.dir, "hangB.trigger");
+			const serverB = makeFakeSttServer(t, "fake-server-b", {
+				exitTrigger: exitB,
+				fail500Trigger: failB,
+				hangTrigger: hangB,
+			});
+			let spawnsB = 0;
+			let sockB = "";
+			const hB = makeHarness({
+				env: {
+					PATH: "",
+					ORDO_STT_CAPTURE_BIN: t.captureStream,
+					ORDO_STT_BIN: t.whisperMarker,
+					ORDO_STT_MODEL: t.model,
+					ORDO_STT_SERVER_BIN: serverB,
+				},
+				now: () => 1000,
+				text: "prefix",
+				spawn: (...args: any[]) => {
+					if (args[0] === serverB) {
+						spawnsB++;
+						const argv: string[] = args[1];
+						sockB = argv[argv.indexOf("--host") + 1];
+					}
+					const child = (realSpawn as any)(...args);
+					if (args[0] === serverB) childB = child;
+					if ((args[0] === serverB || args[0] === t.captureStream) && typeof child.pid === "number") {
+						spawnedPids.add(child.pid);
+					}
+					return child;
+				},
+			});
+			shutdownB = () => hB.shutdown();
+			rmSync(join(t.dir, "stream.marker"), { force: true });
+			await hB.start();
+			expect(spawnsB).toBe(0);
+			expect(hB.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => hB.editorText().includes("server words"), "first managed server partial", 5000);
+			expect(spawnsB).toBe(1);
+			const dirB = dirname(sockB);
+			expect(existsSync(dirB)).toBe(true);
+			expect(statSync(dirB).mode & 0o777).toBe(0o700);
+			writeFileSync(hangB, "hang");
+			await waitFor(() => existsSync(hangB + ".hit"), "server hung request for timeout", 4000);
+			rmSync(hangB, { force: true });
+			writeFileSync(failB, "fail");
+			await waitFor(() => !alive(childB.pid), "server child killed after timeout and 500 failures", 12000);
+			await waitFor(() => !existsSync(dirB), "private dir removed after timeout and 500 failures", 3000);
+			await waitFor(() => hB.editorText().includes("rough words"), "cli fallback after timeout and 500 failures", 5000);
+			expect(hB.editorText()).toBe("prefix rough words");
+			expect(hB.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => (hB.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result after max failures", 4000);
+			expect(hB.editorText()).toBe("prefix rough words clean final words");
+			rmSync(failB, { force: true });
+			rmSync(join(t.dir, "stream.marker"), { force: true });
+			hB.ctx.ui.setEditorText("prefix");
+			expect(hB.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => spawnsB === 2, "server retried on a later recording", 5000);
+			await waitFor(() => hB.editorText().includes("server words"), "server partial after retry", 5000);
+			const dirB2 = dirname(sockB);
+			expect(dirB2).not.toBe(dirB);
+			expect(existsSync(dirB2)).toBe(true);
+			expect(statSync(dirB2).mode & 0o777).toBe(0o700);
+			const pidB2 = childB.pid;
+			hB.shutdown();
+			await waitFor(() => !alive(pidB2), "shutdown kills live server child", 3000);
+			await waitFor(() => !existsSync(dirB2), "shutdown removes private socket dir", 3000);
+		} finally {
+			try {
+				shutdownA?.();
+			} catch {}
+			try {
+				shutdownB?.();
+			} catch {}
+			try {
+				await waitFor(() => [...spawnedPids].every((pid) => !alive(pid)), "cleanup children dead", 3000);
+			} catch {}
+			t.cleanup();
+		}
+	}, 25000);
+
 	test("long pending commits at the quietest chunk and leaves a smaller remainder", async () => {
 		const t = makeTempScripts();
 		let clock = 1000;
@@ -1237,16 +1831,18 @@ echo "ok"
 		}
 	});
 
-	test("chooseCommitCut picks the quietest 100ms boundary in the 4-5s window", () => {
+	test("chooseCommitCut picks the quietest 100ms boundary in the commit window", () => {
 		const n = COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS;
+		const a = COMMIT_CHUNKS + 1;
+		const b = COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS - 1;
 		const rms = Array(n).fill(0.5);
-		rms[COMMIT_CHUNKS + 5] = 0.01;
-		rms[COMMIT_CHUNKS + 7] = 0;
-		expect(chooseCommitCut(rms)).toBe(COMMIT_CHUNKS + 7);
+		rms[a] = 0.01;
+		rms[b] = 0;
+		expect(chooseCommitCut(rms)).toBe(b);
 		const tie = Array(n).fill(0.5);
-		tie[COMMIT_CHUNKS + 3] = 0.1;
-		tie[COMMIT_CHUNKS + 6] = 0.1;
-		expect(chooseCommitCut(tie)).toBe(COMMIT_CHUNKS + 3);
+		tie[a] = 0.1;
+		tie[b] = 0.1;
+		expect(chooseCommitCut(tie)).toBe(a);
 		expect(chooseCommitCut(Array(n - 1).fill(0.5))).toBeNull();
 	});
 
@@ -1548,7 +2144,10 @@ echo "ok"
 		try {
 			await h.start();
 			expect(h.input("\x00")).toEqual({ consume: true });
-			await waitFor(() => h.editorText() === `prefix w${COMMIT_CHUNKS}`, "first commit");
+			await waitFor(
+				() => h.editorText() === `prefix w${COMMIT_CHUNKS} w${COMMIT_TAIL_CHUNKS}`,
+				"first commit and stable remainder",
+			);
 			writeFileSync(t.regrowTrigger, "go");
 			await waitFor(
 				() => h.editorText() === `prefix w${COMMIT_CHUNKS} w${COMMIT_CHUNKS} w${COMMIT_TAIL_CHUNKS}`,

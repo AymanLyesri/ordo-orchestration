@@ -10,24 +10,37 @@
 //   ORDO_STT_BIN          ~/.local/share/ordo-stt/bin/whisper-cli
 //   ORDO_STT_MODEL        ~/.local/share/ordo-stt/models/ggml-base.en.bin
 //   ORDO_STT_CAPTURE_BIN  parec (looked up on PATH)
+//   ORDO_STT_SERVER_BIN   ~/.local/share/ordo-stt/bin/whisper-server
+//   ORDO_STT_SERVER_SOCKET  test seam: POST to this unix socket, skip spawn
+// Partial passes cap audio_ctx (512 encoder positions ~10.2 s, covers the 2.6 s commit window) per request;
+// final passes keep full context. Both use ggml-base.en.bin (no tiny model needed).
 // Install reference:
 //   git clone --depth 1 https://github.com/ggml-org/whisper.cpp ~/.local/share/ordo-stt/src/whisper.cpp
 //   cmake -S ~/.local/share/ordo-stt/src/whisper.cpp -B ~/.local/share/ordo-stt/src/whisper.cpp/build -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF
-//   cmake --build ~/.local/share/ordo-stt/src/whisper.cpp/build --target whisper-cli -j8
+//   cmake --build ~/.local/share/ordo-stt/src/whisper.cpp/build --target whisper-cli whisper-server -j8
 //   install -m755 ~/.local/share/ordo-stt/src/whisper.cpp/build/bin/whisper-cli ~/.local/share/ordo-stt/bin/whisper-cli
+//   install -m755 ~/.local/share/ordo-stt/src/whisper.cpp/build/bin/whisper-server ~/.local/share/ordo-stt/bin/whisper-server
 //   curl -fL -o ~/.local/share/ordo-stt/models/ggml-base.en.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
 import { spawn as nodeSpawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { connect as netConnect } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-export const PARTIAL_TICK_MS = 800;
-export const PARTIAL_MIN_AUDIO_MS = 600;
-export const PARTIAL_TIMEOUT_MS = 4000;
-// Measured whisper-cli on 9 s of 16 kHz PCM: ~2.3 s, so a 4 s commit window stays under 2 s.
-export const COMMIT_CHUNKS = 40;
-export const COMMIT_TAIL_CHUNKS = 10;
+export const PARTIAL_TICK_MS = 250;
+export const PARTIAL_MIN_AUDIO_MS = 400;
+// Measured warm whisper-server on 1-5 s of 16 kHz PCM: ~2.0-2.5 s with full audio_ctx, ~0.6-0.8 s
+// with per-request audio_ctx=512; single in-flight passes keep live refresh ~0.7-0.9 s.
+export const PARTIAL_AUDIO_CTX = 512;
+export const PARTIAL_TIMEOUT_MS = 2500;
+// 20 + 6 chunks = 2.6 s of audio per commit window.
+export const COMMIT_CHUNKS = 20;
+export const COMMIT_TAIL_CHUNKS = 6;
 export const FINAL_TIMEOUT_MS = 15000;
+export const SERVER_START_TIMEOUT_MS = 8000;
+export const SERVER_START_PARTIAL_GRACE_MS = 1000;
+export const SERVER_MAX_FAILURES = 2;
 export type SttState = "idle" | "recording" | "transcribing" | "result" | "error";
 
 export const BAR_GLYPHS = " ▁▂▃▄▅▆▇█";
@@ -178,12 +191,16 @@ export function resolveSttPaths(env: Record<string, string | undefined> = proces
 	bin: string;
 	model: string;
 	capture: string;
+	serverBin: string;
+	serverSocket: string;
 } {
 	const base = join(homedir(), ".local/share/ordo-stt");
 	return {
 		bin: env.ORDO_STT_BIN || join(base, "bin/whisper-cli"),
 		model: env.ORDO_STT_MODEL || join(base, "models/ggml-base.en.bin"),
 		capture: env.ORDO_STT_CAPTURE_BIN || "parec",
+		serverBin: env.ORDO_STT_SERVER_BIN || join(base, "bin/whisper-server"),
+		serverSocket: env.ORDO_STT_SERVER_SOCKET || "",
 	};
 }
 
@@ -202,17 +219,28 @@ function stripStt(err: unknown): string {
 	return msg.replace(/^stt:\s*/, "");
 }
 
+function normalizeTranscript(raw: string): string {
+	return raw
+		.trim()
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean)
+		.join(" ");
+}
+
 type SpawnFn = typeof nodeSpawn;
 
 export function transcribeWav(
 	wavPath: string,
-	opts: { bin?: string; model?: string; timeoutMs?: number } = {},
+	opts: { bin?: string; model?: string; timeoutMs?: number; audioCtx?: number } = {},
 	spawnImpl: SpawnFn = nodeSpawn,
 ): Promise<string> {
 	const paths = resolveSttPaths();
 	const bin = opts.bin ?? paths.bin;
 	const model = opts.model ?? paths.model;
 	const timeoutMs = opts.timeoutMs ?? 60000;
+	const args = ["-m", model, "-f", wavPath, "-l", "en", "-nt"];
+	if (opts.audioCtx) args.push("-ac", String(opts.audioCtx));
 	if (!existsSync(bin)) return Promise.reject(new Error(`stt: missing whisper-cli at ${bin}`));
 	if (!existsSync(model)) return Promise.reject(new Error(`stt: missing model at ${model}`));
 	if (!existsSync(wavPath)) return Promise.reject(new Error(`stt: missing audio file at ${wavPath}`));
@@ -222,7 +250,7 @@ export function transcribeWav(
 		let stdout = "";
 		let stderr = "";
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
-		const child = spawnImpl(bin, ["-m", model, "-f", wavPath, "-l", "en", "-nt"], {
+		const child = spawnImpl(bin, args, {
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		const finish = (fn: () => void) => {
@@ -262,18 +290,130 @@ export function transcribeWav(
 				finish(() => reject(new Error(`stt: whisper-cli exited ${code}: ${first}`)));
 				return;
 			}
-			const text = stdout
-				.trim()
-				.split(/\r?\n/)
-				.map((l) => l.trim())
-				.filter(Boolean)
-				.join(" ");
+			const text = normalizeTranscript(stdout);
 			if (!text) {
 				finish(() => reject(new Error("stt: no speech detected")));
 				return;
 			}
 			finish(() => resolve(text));
 		});
+	});
+}
+
+type SttServerError = Error & { serverHealth?: boolean; noSpeech?: boolean };
+
+function serverHealthError(message: string): SttServerError {
+	const err: SttServerError = new Error(message);
+	err.serverHealth = true;
+	return err;
+}
+
+function serverNoSpeechError(): SttServerError {
+	const err: SttServerError = new Error("stt: no speech detected");
+	err.noSpeech = true;
+	return err;
+}
+
+export function transcribeViaServer(
+	wav: Buffer,
+	opts: {
+		socketPath: string;
+		timeoutMs?: number;
+		audioCtx?: number;
+		onRequest?: (abort: () => void) => void;
+	},
+): Promise<string> {
+	const timeoutMs = opts.timeoutMs ?? 60000;
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const finish = (fn: () => void) => {
+			if (settled) return;
+			settled = true;
+			if (timer) clearTimeout(timer);
+			fn();
+		};
+		const boundary = `----ordo-stt-${Math.random().toString(36).slice(2)}`;
+		const field = (name: string, value: string) =>
+			Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`);
+		const body = Buffer.concat([
+			Buffer.from(
+				`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n`,
+			),
+			wav,
+			Buffer.from("\r\n"),
+			field("language", "en"),
+			field("no_timestamps", "true"),
+			field("response_format", "json"),
+			...(opts.audioCtx ? [field("audio_ctx", String(opts.audioCtx))] : []),
+			Buffer.from(`--${boundary}--\r\n`),
+		]);
+		const req = httpRequest(
+			{
+				socketPath: opts.socketPath,
+				path: "/inference",
+				method: "POST",
+				agent: false,
+				headers: {
+					Connection: "close",
+					"Content-Type": `multipart/form-data; boundary=${boundary}`,
+					"Content-Length": body.length,
+				},
+			},
+			(res) => {
+				let data = "";
+				res.setEncoding("utf8");
+				res.on("data", (chunk: string) => (data += chunk));
+				res.on("end", () => {
+					finish(() => {
+						if (res.statusCode !== 200) {
+							reject(serverHealthError(`stt: whisper-server responded ${res.statusCode}`));
+							return;
+						}
+						let parsed: any;
+						try {
+							parsed = JSON.parse(data);
+						} catch {
+							reject(serverHealthError("stt: invalid whisper-server response"));
+							return;
+						}
+						if (typeof parsed?.text !== "string") {
+							reject(serverHealthError("stt: invalid whisper-server response"));
+							return;
+						}
+						const text = normalizeTranscript(parsed.text);
+						if (!text) {
+							reject(serverNoSpeechError());
+							return;
+						}
+						resolve(text);
+					});
+				});
+				res.on("error", (err: Error) =>
+					finish(() => reject(serverHealthError(`stt: whisper-server response failed: ${err.message}`))),
+				);
+				res.on("aborted", () =>
+					finish(() => reject(serverHealthError("stt: whisper-server response aborted"))),
+				);
+				res.on("close", () => {
+					if (!res.complete) {
+						finish(() => reject(serverHealthError("stt: whisper-server response closed")));
+					}
+				});
+			},
+		);
+		opts.onRequest?.(() => {
+			finish(() => reject(new Error("stt: whisper-server request aborted")));
+			req.destroy();
+		});
+		req.on("error", (err: Error) =>
+			finish(() => reject(serverHealthError(`stt: whisper-server request failed: ${err.message}`))),
+		);
+		timer = setTimeout(() => {
+			finish(() => reject(serverHealthError(`stt: whisper-server timed out after ${timeoutMs} ms`)));
+			req.destroy();
+		}, timeoutMs);
+		req.end(body);
 	});
 }
 
@@ -375,7 +515,16 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 	let partialTimer: ReturnType<typeof setInterval> | undefined;
 	let capture: CaptureHandle | null = null;
 	let captureRunning = false;
-	let transcribeChild: any = null;
+	let passInFlight = false;
+	let activeRequest: { abort: () => void } | null = null;
+	let serverChild: any = null;
+	let serverSockPath = "";
+	let serverSockDir = "";
+	let serverReady = false;
+	let serverStarting: Promise<boolean> | null = null;
+	let serverStartAt = 0;
+	let serverFailures = 0;
+	let serverDisabled = false;
 	let tuiRef: any = null;
 	let widgetInstalled = false;
 	let disposed = false;
@@ -451,13 +600,177 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		}
 	};
 
-	const killTranscribeChild = () => {
-		if (transcribeChild) {
+	const killPass = () => {
+		passInFlight = false;
+		const active = activeRequest;
+		activeRequest = null;
+		if (active) {
 			try {
-				transcribeChild.kill("SIGKILL");
+				active.abort();
 			} catch {}
-			transcribeChild = null;
 		}
+	};
+
+	const cleanupServerDir = (dir: string) => {
+		if (!dir) return;
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {}
+	};
+
+	const noteServerFailure = () => {
+		if (disposed) return;
+		serverFailures++;
+		if (serverFailures >= SERVER_MAX_FAILURES) {
+			serverDisabled = true;
+			stopServer();
+		}
+	};
+
+	const startServer = (): Promise<boolean> => {
+		let dir = "";
+		try {
+			dir = mkdtempSync(join(tmpdir(), "ordo-stt-"));
+			chmodSync(dir, 0o700);
+		} catch {
+			cleanupServerDir(dir);
+			noteServerFailure();
+			return Promise.resolve(false);
+		}
+		const sock = join(dir, "server.sock");
+		try {
+			rmSync(sock, { force: true });
+		} catch {}
+		let child: any;
+		try {
+			child = spawnImpl(
+				paths.serverBin,
+				["-m", paths.model, "--host", sock, "--port", "8080", "-l", "en", "-nt"],
+				{ stdio: ["ignore", "ignore", "ignore"] },
+			);
+		} catch {
+			cleanupServerDir(dir);
+			noteServerFailure();
+			return Promise.resolve(false);
+		}
+		serverChild = child;
+		serverSockPath = sock;
+		serverSockDir = dir;
+		serverReady = false;
+		let exited = false;
+		let readied = false;
+		return new Promise<boolean>((resolve) => {
+			let settled = false;
+			const finish = (ok: boolean) => {
+				if (settled) return;
+				settled = true;
+				resolve(ok);
+			};
+			const dropChild = () => {
+				if (serverChild === child) {
+					serverChild = null;
+					serverSockPath = "";
+					serverSockDir = "";
+					serverReady = false;
+				}
+				cleanupServerDir(dir);
+			};
+			const abortStart = () => {
+				dropChild();
+				try {
+					child.kill("SIGKILL");
+				} catch {}
+				noteServerFailure();
+				finish(false);
+			};
+			child.on("error", () => {
+				exited = true;
+				if (serverChild === child) abortStart();
+				else finish(false);
+			});
+			child.on("exit", () => {
+				exited = true;
+				if (serverChild !== child) {
+					finish(false);
+					return;
+				}
+				dropChild();
+				noteServerFailure();
+				if (!readied) finish(false);
+			});
+			const deadline = Date.now() + SERVER_START_TIMEOUT_MS;
+			const attempt = () => {
+				if (exited || serverChild !== child) {
+					if (serverChild === child) abortStart();
+					else finish(false);
+					return;
+				}
+				const conn = netConnect(sock);
+				conn.once("connect", () => {
+					conn.destroy();
+					if (exited || serverChild !== child) {
+						if (serverChild === child) abortStart();
+						else finish(false);
+						return;
+					}
+					readied = true;
+					serverReady = true;
+					serverFailures = 0;
+					finish(true);
+				});
+				conn.once("error", () => {
+					conn.destroy();
+					if (exited) {
+						if (serverChild === child) abortStart();
+						else finish(false);
+						return;
+					}
+					if (serverChild !== child) {
+						finish(false);
+						return;
+					}
+					if (Date.now() >= deadline) {
+						abortStart();
+						return;
+					}
+					setTimeout(attempt, 100);
+				});
+			};
+			attempt();
+		});
+	};
+
+	const ensureServer = (): Promise<boolean> => {
+		if (paths.serverSocket) return Promise.resolve(true);
+		if (serverDisabled) return Promise.resolve(false);
+		if (serverReady && serverChild) return Promise.resolve(true);
+		if (serverStarting) return serverStarting;
+		if (!existsSync(paths.serverBin) || !existsSync(paths.model)) return Promise.resolve(false);
+		let start: Promise<boolean>;
+		serverStartAt = Date.now();
+		start = startServer().then((ok) => {
+			if (serverStarting === start) serverStarting = null;
+			return ok;
+		});
+		serverStarting = start;
+		return start;
+	};
+
+	const stopServer = () => {
+		if (paths.serverSocket) return;
+		const child = serverChild;
+		const dir = serverSockDir;
+		serverChild = null;
+		serverSockPath = "";
+		serverSockDir = "";
+		serverReady = false;
+		serverStarting = null;
+		if (child) {
+			try {
+				child.kill("SIGKILL");
+			} catch {}
+		}
+		cleanupServerDir(dir);
 	};
 
 	const renderEditorText = () =>
@@ -588,35 +901,74 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		return wavPath;
 	};
 
-	const runTranscribe = (wavPath: string, timeoutMs: number): Promise<string> => {
+	const transcribePass = async (pcm: Buffer, timeoutMs: number, audioCtx?: number): Promise<string> => {
 		const gen = ++passGeneration;
-		const wrapped: SpawnFn = ((...args: any[]) => {
-			const child = (spawnImpl as any)(...args);
-			transcribeChild = child;
-			child.on("close", () => {
-				if (transcribeChild === child) transcribeChild = null;
-			});
-			return child;
-		}) as SpawnFn;
-		return transcribeWav(wavPath, { bin: paths.bin, model: paths.model, timeoutMs }, wrapped).then((text) => {
-			if (gen !== passGeneration || disposed) throw new Error("stt: pass cancelled");
-			return text;
-		});
-	};
-
-	const transcribePass = async (pcm: Buffer, timeoutMs: number): Promise<string> => {
-		const wavPath = writePassWav(pcm);
+		passInFlight = true;
+		const deadline = Date.now() + timeoutMs;
+		const setAbort = (abort: () => void) => {
+			if (gen === passGeneration) activeRequest = { abort };
+		};
+		const done = () => {
+			if (gen === passGeneration) {
+				passInFlight = false;
+				activeRequest = null;
+			}
+		};
 		try {
-			return await runTranscribe(wavPath, timeoutMs);
-		} finally {
+			const serverSock = !serverDisabled ? paths.serverSocket || (serverReady ? serverSockPath : "") : "";
+			if (serverSock) {
+				try {
+					const text = await transcribeViaServer(makeWav(pcm, 16000), {
+						socketPath: serverSock,
+						timeoutMs,
+						audioCtx,
+						onRequest: setAbort,
+					});
+					if (gen !== passGeneration || disposed) throw new Error("stt: pass cancelled");
+					serverFailures = 0;
+					return text;
+				} catch (err) {
+					if (gen !== passGeneration || disposed) throw err;
+					if ((err as SttServerError).noSpeech) {
+						serverFailures = 0;
+						throw err;
+					}
+					if ((err as SttServerError).serverHealth) noteServerFailure();
+					if (deadline - Date.now() <= 0) throw err;
+				}
+			}
+			const cliTimeoutMs = serverSock ? Math.max(1, deadline - Date.now()) : timeoutMs;
+			const wavPath = writePassWav(pcm);
 			try {
-				rmSync(wavPath, { force: true });
-			} catch {}
+				const wrapped: SpawnFn = ((...args: any[]) => {
+					const child = (spawnImpl as any)(...args);
+					setAbort(() => {
+						try {
+							child.kill("SIGKILL");
+						} catch {}
+					});
+					return child;
+				}) as SpawnFn;
+				const text = await transcribeWav(
+					wavPath,
+					{ bin: paths.bin, model: paths.model, timeoutMs: cliTimeoutMs, audioCtx },
+					wrapped,
+				);
+				if (gen !== passGeneration || disposed) throw new Error("stt: pass cancelled");
+				return text;
+			} finally {
+				try {
+					rmSync(wavPath, { force: true });
+				} catch {}
+			}
+		} finally {
+			done();
 		}
 	};
 
 	const runPartialTick = async () => {
-		if (mode !== "recording" || transcribeChild) return;
+		if (mode !== "recording" || passInFlight) return;
+		if (serverStarting && Date.now() - serverStartAt < SERVER_START_PARTIAL_GRACE_MS) return;
 		if (pending.length * 100 < PARTIAL_MIN_AUDIO_MS) return;
 		if (pending.length === lastAttemptedChunks) return;
 		const chunks = pending.length;
@@ -625,7 +977,7 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		const pcm = Buffer.concat(slice.map((c) => c.pcm));
 		lastAttemptedChunks = chunks;
 		try {
-			const text = await transcribePass(pcm, PARTIAL_TIMEOUT_MS);
+			const text = await transcribePass(pcm, PARTIAL_TIMEOUT_MS, PARTIAL_AUDIO_CTX);
 			if (disposed || mode !== "recording") return;
 			reanchorEditor();
 			if (cut !== null) {
@@ -648,7 +1000,7 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		clearTick();
 		clearPartialTimer();
 		passGeneration++;
-		killTranscribeChild();
+		killPass();
 		if (capture) {
 			capture.kill();
 			capture = null;
@@ -677,13 +1029,15 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 			fail(`capture command not found: ${paths.capture}`);
 			return;
 		}
-		if (!existsSync(paths.bin)) {
-			fail(`missing whisper-cli at ${paths.bin}`);
-			return;
-		}
-		if (!existsSync(paths.model)) {
-			fail(`missing model at ${paths.model}`);
-			return;
+		if (!paths.serverSocket) {
+			if (!existsSync(paths.bin) && !existsSync(paths.serverBin)) {
+				fail(`missing whisper-cli at ${paths.bin}`);
+				return;
+			}
+			if (!existsSync(paths.model)) {
+				fail(`missing model at ${paths.model}`);
+				return;
+			}
 		}
 		targetLevels = [];
 		displayLevels = Array(BAR_COUNT).fill(0);
@@ -722,6 +1076,9 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		partialTimer = setInterval(() => {
 			void runPartialTick();
 		}, PARTIAL_TICK_MS);
+		serverFailures = 0;
+		serverDisabled = false;
+		void ensureServer();
 		syncUI();
 	};
 
@@ -732,7 +1089,7 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		clearPartialTimer();
 		captureRunning = false;
 		passGeneration++;
-		killTranscribeChild();
+		killPass();
 		const handle = capture;
 		try {
 			const pcm = handle ? await handle.stop() : Buffer.alloc(0);
@@ -777,7 +1134,7 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		clearTick();
 		clearPartialTimer();
 		passGeneration++;
-		killTranscribeChild();
+		killPass();
 		captureRunning = false;
 		if (capture) {
 			capture.kill();
@@ -845,7 +1202,8 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 			capture.kill();
 			capture = null;
 		}
-		killTranscribeChild();
+		killPass();
+		stopServer();
 		pending = [];
 		removeRecDir();
 	});
