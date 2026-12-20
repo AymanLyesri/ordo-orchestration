@@ -1,10 +1,43 @@
 import { describe, test, expect } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import questionExtension, { OTHER_LABEL, PARAMETERS, validateQuestions } from "../extensions/question.ts";
 
-function makeHarness(opts: { mode?: string; selectAnswers?: (string | undefined)[]; inputAnswers?: (string | undefined)[] } = {}) {
+type HarnessOpts = {
+	mode?: string;
+	selectAnswers?: (string | undefined)[];
+	inputAnswers?: (string | undefined)[];
+	env?: Record<string, string | undefined>;
+	events?: boolean;
+	runMetadata?: (args: string[]) => Promise<void>;
+	useDefaultRunMetadata?: boolean;
+	selectError?: unknown;
+	inputError?: unknown;
+	throwOnInactive?: boolean;
+};
+
+function makeHarness(opts: HarnessOpts = {}) {
 	let toolDef: any;
+	const events: { event: string; data: any }[] = [];
+	const timeline: string[] = [];
 	const pi: any = { registerTool: (def: any) => { toolDef = def; } };
-	questionExtension(pi);
+	if (opts.events !== false) {
+		pi.events = {
+			emit: (event: string, data: any) => {
+				events.push({ event, data });
+				timeline.push(`event:${data?.active}`);
+				if (opts.throwOnInactive && data?.active === false) throw new Error("inactive listener boom");
+			},
+		};
+	}
+	const metadataCalls: string[][] = [];
+	const env = opts.env ?? { HERDR_ENV: "1", HERDR_PANE_ID: "pane-1" };
+	const runMetadata = opts.runMetadata ?? (async (args: string[]) => {
+		metadataCalls.push([...args]);
+		timeline.push(args.includes("--token") ? "meta:set" : "meta:clear");
+	});
+	questionExtension(pi, opts.useDefaultRunMetadata ? { env } : { env, runMetadata });
 	const selectCalls: any[] = [];
 	const inputCalls: any[] = [];
 	const selects = [...(opts.selectAnswers ?? [])];
@@ -12,12 +45,22 @@ function makeHarness(opts: { mode?: string; selectAnswers?: (string | undefined)
 	const ctx: any = {
 		mode: opts.mode ?? "tui",
 		ui: {
-			select: async (title: string, options: string[]) => { selectCalls.push({ title, options: [...options] }); return selects.shift(); },
-			input: async (title: string, placeholder?: string) => { inputCalls.push({ title, placeholder }); return inputs.shift(); },
+			select: async (title: string, options: string[]) => {
+				selectCalls.push({ title, options: [...options] });
+				timeline.push("select");
+				if (opts.selectError !== undefined) throw opts.selectError;
+				return selects.shift();
+			},
+			input: async (title: string, placeholder?: string) => {
+				inputCalls.push({ title, placeholder });
+				timeline.push("input");
+				if (opts.inputError !== undefined) throw opts.inputError;
+				return inputs.shift();
+			},
 		},
 	};
 	const run = (questions: any) => toolDef.execute("call-1", { questions }, undefined, undefined, ctx);
-	return { toolDef, ctx, selectCalls, inputCalls, run };
+	return { toolDef, ctx, selectCalls, inputCalls, events, metadataCalls, timeline, run };
 }
 const text = (r: any) => r.content[0].text;
 const q = (over: object = {}) => ({ question: "Pick?", options: ["A", "B"], ...over });
@@ -137,6 +180,172 @@ describe("non-interactive", () => {
 			expect(text(r)).toContain("ask the user in plain chat");
 			expect(h.selectCalls).toEqual([]);
 			expect(h.inputCalls).toEqual([]);
+		}
+	});
+});
+
+describe("pending question reporting", () => {
+	test("pending question normal answer sets token, emits active, then inactive and clears", async () => {
+		const h = makeHarness({ selectAnswers: ["A"] });
+		const r = await h.run([q({ question: "  Pick?  " })]);
+		expect(r.isError).toBeUndefined();
+		expect(h.events).toEqual([
+			{ event: "herdr:blocked", data: { active: true, label: "Pick?" } },
+			{ event: "herdr:blocked", data: { active: false } },
+		]);
+		expect(h.metadataCalls).toEqual([
+			["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--token", "pending_question=1"],
+			["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--clear-token", "pending_question"],
+		]);
+		expect(h.timeline).toEqual(["meta:set", "event:true", "select", "event:false", "meta:clear"]);
+	});
+
+	test("pending question cancel at select emits inactive and clears", async () => {
+		const h = makeHarness({ selectAnswers: [undefined] });
+		const r = await h.run([q()]);
+		expect(r.details.cancelled).toBe(true);
+		expect(h.events.map((e) => e.data.active)).toEqual([true, false]);
+		expect(h.metadataCalls.length).toBe(2);
+		expect(h.timeline).toEqual(["meta:set", "event:true", "select", "event:false", "meta:clear"]);
+	});
+
+	test("pending question stays active across Other ui.input and clears", async () => {
+		const h = makeHarness({ selectAnswers: [OTHER_LABEL], inputAnswers: ["mine"] });
+		const r = await h.run([q()]);
+		expect(r.details.cancelled).toBe(false);
+		expect(h.inputCalls.length).toBe(1);
+		expect(h.events.map((e) => e.data.active)).toEqual([true, false]);
+		expect(h.timeline).toEqual(["meta:set", "event:true", "select", "input", "event:false", "meta:clear"]);
+	});
+
+	test("pending question multi-question emits one pair, clears once, trims label to 80", async () => {
+		const longQ = "Q".repeat(100);
+		const h = makeHarness({ selectAnswers: ["A", "B"] });
+		const r = await h.run([q({ question: `  ${longQ}  ` }), q({ question: "Second?" })]);
+		expect(r.details.cancelled).toBe(false);
+		expect(h.events).toEqual([
+			{ event: "herdr:blocked", data: { active: true, label: "Q".repeat(80) } },
+			{ event: "herdr:blocked", data: { active: false } },
+		]);
+		expect(h.metadataCalls.length).toBe(2);
+		expect(h.metadataCalls.filter((a) => a.includes("--clear-token")).length).toBe(1);
+		expect(h.timeline).toEqual(["meta:set", "event:true", "select", "select", "event:false", "meta:clear"]);
+	});
+
+	test("pending question invalid params emits nothing and skips metadata", async () => {
+		const h = makeHarness();
+		const r = await h.run([q({ options: ["A"] })]);
+		expect(r.isError).toBe(true);
+		expect(h.events).toEqual([]);
+		expect(h.metadataCalls).toEqual([]);
+	});
+
+	test("pending question non-TUI modes emit nothing and skip metadata", async () => {
+		for (const mode of ["rpc", "print"]) {
+			const h = makeHarness({ mode, selectAnswers: ["A"] });
+			const r = await h.run([q()]);
+			expect(r.isError).toBe(true);
+			expect(h.events).toEqual([]);
+			expect(h.metadataCalls).toEqual([]);
+		}
+	});
+
+	test("pending question env guard skips metadata but still emits; no-events does not throw", async () => {
+		const envs = [
+			{},
+			{ HERDR_ENV: "1" },
+			{ HERDR_ENV: "1", HERDR_PANE_ID: "" },
+			{ HERDR_ENV: "1", HERDR_PANE_ID: "   " },
+			{ HERDR_ENV: "0", HERDR_PANE_ID: "pane-1" },
+		];
+		for (const env of envs) {
+			const h = makeHarness({ env, selectAnswers: ["A"] });
+			const r = await h.run([q()]);
+			expect(r.isError).toBeUndefined();
+			expect(h.metadataCalls).toEqual([]);
+			expect(h.events.map((e) => e.data.active)).toEqual([true, false]);
+		}
+		const h = makeHarness({ events: false, selectAnswers: ["A"] });
+		const r = await h.run([q()]);
+		expect(r.isError).toBeUndefined();
+		expect(h.metadataCalls.length).toBe(2);
+		const padded = makeHarness({ env: { HERDR_ENV: "1", HERDR_PANE_ID: "  pane-9  " }, selectAnswers: ["A"] });
+		await padded.run([q()]);
+		expect(padded.metadataCalls[0][2]).toBe("pane-9");
+		expect(padded.metadataCalls[1][2]).toBe("pane-9");
+	});
+
+	test("pending question select rejection emits inactive and clears once", async () => {
+		const h = makeHarness({ selectError: new Error("select boom") });
+		await expect(h.run([q()])).rejects.toThrow("select boom");
+		expect(h.events.map((e) => e.data.active)).toEqual([true, false]);
+		expect(h.metadataCalls).toEqual([
+			["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--token", "pending_question=1"],
+			["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--clear-token", "pending_question"],
+		]);
+	});
+
+	test("pending question input rejection emits inactive and clears once", async () => {
+		const h = makeHarness({ selectAnswers: [OTHER_LABEL], inputError: new Error("input boom") });
+		await expect(h.run([q()])).rejects.toThrow("input boom");
+		expect(h.events.map((e) => e.data.active)).toEqual([true, false]);
+		expect(h.metadataCalls).toEqual([
+			["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--token", "pending_question=1"],
+			["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--clear-token", "pending_question"],
+		]);
+	});
+
+	test("pending question cancel at Other input emits inactive and clears once", async () => {
+		for (const ans of [undefined, "", "   "]) {
+			const h = makeHarness({ selectAnswers: [OTHER_LABEL], inputAnswers: [ans] });
+			const r = await h.run([q()]);
+			expect(r.details.cancelled).toBe(true);
+			expect(h.events.map((e) => e.data.active)).toEqual([true, false]);
+			expect(h.metadataCalls).toEqual([
+				["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--token", "pending_question=1"],
+				["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--clear-token", "pending_question"],
+			]);
+		}
+	});
+
+	test("pending question clear still runs when inactive listener throws", async () => {
+		const h = makeHarness({ selectAnswers: ["A"], throwOnInactive: true });
+		await expect(h.run([q()])).rejects.toThrow("inactive listener boom");
+		expect(h.events.map((e) => e.data.active)).toEqual([true, false]);
+		expect(h.metadataCalls).toEqual([
+			["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--token", "pending_question=1"],
+			["pane", "report-metadata", "pane-1", "--source", "ordo-question", "--clear-token", "pending_question"],
+		]);
+	});
+
+	test("pending question default metadata swallows nonexistent binary", async () => {
+		const env = {
+			HERDR_ENV: "1",
+			HERDR_PANE_ID: "pane-1",
+			HERDR_BIN_PATH: join(tmpdir(), "askblock-nonexistent-herdr"),
+		};
+		const h = makeHarness({ env, useDefaultRunMetadata: true, selectAnswers: ["A"] });
+		const r = await h.run([q()]);
+		expect(r.isError).toBeUndefined();
+		expect(h.events.map((e) => e.data.active)).toEqual([true, false]);
+	});
+
+	test("pending question default metadata timeout resolves under 2s", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "askblock-"));
+		const script = join(dir, "slow-herdr");
+		try {
+			writeFileSync(script, "#!/bin/sh\nexec sleep 5\n");
+			chmodSync(script, 0o755);
+			const env = { HERDR_ENV: "1", HERDR_PANE_ID: "pane-1", HERDR_BIN_PATH: script };
+			const h = makeHarness({ env, useDefaultRunMetadata: true, selectAnswers: ["A"] });
+			const start = Date.now();
+			const r = await h.run([q()]);
+			const elapsed = Date.now() - start;
+			expect(r.isError).toBeUndefined();
+			expect(h.events.map((e) => e.data.active)).toEqual([true, false]);
+			expect(elapsed).toBeLessThan(2000);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 });

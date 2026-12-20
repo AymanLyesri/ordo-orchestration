@@ -1,5 +1,9 @@
+import { spawn as nodeSpawn } from "node:child_process";
+
 // Local structural types only (no pi package imports).
 export const OTHER_LABEL = "Other (type your own answer)";
+export const PENDING_QUESTION_SOURCE = "ordo-question";
+export const PENDING_QUESTION_TOKEN = "pending_question";
 
 export type QuestionItem = { question: string; options: string[]; allowOther?: boolean };
 export type QuestionAnswer = { question: string; answer: string; custom: boolean };
@@ -68,13 +72,60 @@ type CtxLike = {
 		input: (title: string, placeholder?: string) => Promise<string | undefined>;
 	};
 };
-type PiLike = { registerTool: (def: any) => void };
+type PiLike = {
+	registerTool: (def: any) => void;
+	events?: { emit?: (event: string, data: unknown) => void };
+};
+type QuestionDeps = {
+	env?: Record<string, string | undefined>;
+	runMetadata?: (args: string[]) => Promise<void>;
+};
 
 function result(text: string, details: unknown, isError = false) {
 	return { content: [{ type: "text", text }], details, ...(isError ? { isError: true } : {}) };
 }
 
-export default function questionExtension(pi: PiLike) {
+// Default metadata reporter: spawn async, no shell, ~400ms timeout, swallow errors/timeouts.
+function defaultRunMetadata(env: Record<string, string | undefined>, args: string[]): Promise<void> {
+	return new Promise<void>((resolve) => {
+		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const finish = () => {
+			if (settled) return;
+			settled = true;
+			if (timer) clearTimeout(timer);
+			resolve();
+		};
+		let child: ReturnType<typeof nodeSpawn>;
+		try {
+			child = nodeSpawn(env.HERDR_BIN_PATH || "herdr", args, { stdio: "ignore" });
+		} catch {
+			finish();
+			return;
+		}
+		timer = setTimeout(() => {
+			try {
+				child.kill();
+			} catch {}
+			finish();
+		}, 400);
+		child.once("error", finish);
+		child.once("close", finish);
+	});
+}
+
+export default function questionExtension(pi: PiLike, deps?: QuestionDeps) {
+	const env = deps?.env ?? process.env;
+	const runMetadata = deps?.runMetadata ?? ((args: string[]) => defaultRunMetadata(env, args));
+	const paneId = (env.HERDR_PANE_ID ?? "").trim();
+	const canReportMetadata = env.HERDR_ENV === "1" && paneId !== "";
+	const reportMetadata = (args: string[]) => {
+		if (!canReportMetadata) return Promise.resolve();
+		return runMetadata(args).catch(() => {});
+	};
+	const emitBlocked = (data: unknown) => {
+		pi.events?.emit?.("herdr:blocked", data);
+	};
 	pi.registerTool({
 		name: "question",
 		label: "Question",
@@ -98,21 +149,48 @@ export default function questionExtension(pi: PiLike) {
 				const text = lines.length ? `cancelled by user\n${lines.join("\n")}` : "cancelled by user (no answers collected)";
 				return result(text, { cancelled: true, answers });
 			};
-			for (const q of params.questions) {
-				const options = q.allowOther === false ? [...q.options] : [...q.options, OTHER_LABEL];
-				const pick = await ctx.ui.select(q.question, options);
-				if (pick === undefined) return cancelled();
-				if (pick === OTHER_LABEL) {
-					const typed = await ctx.ui.input(q.question, "Type your own answer");
-					const text = typed?.trim() ?? "";
-					if (!text) return cancelled();
-					answers.push({ question: q.question, answer: text, custom: true });
-				} else {
-					answers.push({ question: q.question, answer: pick, custom: false });
+			const label = params.questions[0].question.trim().slice(0, 80);
+			try {
+				await reportMetadata([
+					"pane",
+					"report-metadata",
+					paneId,
+					"--source",
+					PENDING_QUESTION_SOURCE,
+					"--token",
+					`${PENDING_QUESTION_TOKEN}=1`,
+				]);
+				emitBlocked({ active: true, label });
+				for (const q of params.questions) {
+					const options = q.allowOther === false ? [...q.options] : [...q.options, OTHER_LABEL];
+					const pick = await ctx.ui.select(q.question, options);
+					if (pick === undefined) return cancelled();
+					if (pick === OTHER_LABEL) {
+						const typed = await ctx.ui.input(q.question, "Type your own answer");
+						const text = typed?.trim() ?? "";
+						if (!text) return cancelled();
+						answers.push({ question: q.question, answer: text, custom: true });
+					} else {
+						answers.push({ question: q.question, answer: pick, custom: false });
+					}
+					lines.push(`${answers.length}. ${q.question}: ${answers[answers.length - 1].answer}`);
 				}
-				lines.push(`${answers.length}. ${q.question}: ${answers[answers.length - 1].answer}`);
+				return result(lines.join("\n"), { cancelled: false, answers });
+			} finally {
+				try {
+					emitBlocked({ active: false });
+				} finally {
+					await reportMetadata([
+						"pane",
+						"report-metadata",
+						paneId,
+						"--source",
+						PENDING_QUESTION_SOURCE,
+						"--clear-token",
+						PENDING_QUESTION_TOKEN,
+					]);
+				}
 			}
-			return result(lines.join("\n"), { cancelled: false, answers });
 		},
 	});
 }
