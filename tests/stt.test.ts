@@ -13,6 +13,7 @@ import sttExtension, {
 	isCtrlSpaceKey,
 	makeWav,
 	PARTIAL_TIMEOUT_MS,
+	PARTIAL_TICK_MS,
 	pcmRms,
 	renderSttWidget,
 	resolveSttPaths,
@@ -2178,6 +2179,7 @@ function writePatternCapture(
 	name: string,
 	before: Array<["speech" | "quiet" | "silence", number]>,
 	after?: { trigger: string; parts: Array<["speech" | "quiet" | "silence", number]> },
+	markers?: { before?: string; after?: string },
 ) {
 	const lines = [
 		"#!/usr/bin/env python3",
@@ -2193,10 +2195,12 @@ function writePatternCapture(
 		"        out.flush()",
 	];
 	for (const [kind, n] of before) lines.push(`emit(${JSON.stringify(kind)}, ${n})`);
+	if (markers?.before) lines.push(`open(${JSON.stringify(markers.before)}, "w").close()`);
 	if (after) {
 		lines.push(`TRIGGER = ${JSON.stringify(after.trigger)}`);
 		lines.push("while not os.path.exists(TRIGGER): time.sleep(0.05)");
 		for (const [kind, n] of after.parts) lines.push(`emit(${JSON.stringify(kind)}, ${n})`);
+		if (markers?.after) lines.push(`open(${JSON.stringify(markers.after)}, "w").close()`);
 	}
 	lines.push("while True: time.sleep(0.1)");
 	return t.write(name, lines.join("\n") + "\n");
@@ -2210,6 +2214,27 @@ const readProbeLog = (logPath: string): Array<{ ctx: boolean; chunks: number }> 
 				.filter(Boolean)
 				.map((line) => JSON.parse(line))
 		: [];
+
+function stubIntervals() {
+	const originalSetInterval = globalThis.setInterval;
+	const originalClearInterval = globalThis.clearInterval;
+	let partial: (() => void) | null = null;
+	let nextId = 1;
+	globalThis.setInterval = ((fn: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+		if (ms === PARTIAL_TICK_MS) partial = () => fn(...args);
+		return nextId++ as any;
+	}) as typeof setInterval;
+	globalThis.clearInterval = (() => {}) as typeof clearInterval;
+	return {
+		tickPartial() {
+			partial?.();
+		},
+		restore() {
+			globalThis.setInterval = originalSetInterval;
+			globalThis.clearInterval = originalClearInterval;
+		},
+	};
+}
 
 describe("sentence-level full-context STT commits", () => {
 	test("partial re-transcribes whole phrase and replaces earlier live words", async () => {
@@ -2322,7 +2347,7 @@ describe("sentence-level full-context STT commits", () => {
 				expect(h.editorText()).toBe("prefix Hello there.");
 				const reqs = readProbeLog(logPath);
 				expect(reqs.some((r) => !r.ctx && r.chunks === 8)).toBe(true);
-				expect(reqs.some((r) => r.ctx)).toBe(true);
+				expect(reqs.filter((r) => r.ctx)).toEqual([]);
 			} finally {
 				h.shutdown();
 			}
@@ -2403,12 +2428,13 @@ describe("sentence-level full-context STT commits", () => {
 		const t = makeTempScripts();
 		try {
 			const logPath = join(t.dir, "two.log");
-			const capture = writePatternCapture(t, "fake-parec-two", [
-				["speech", 4],
-				["silence", 3],
-				["speech", 6],
-				["silence", 3],
-			]);
+			const trigger = join(t.dir, "two.trigger");
+			const capture = writePatternCapture(
+				t,
+				"fake-parec-two",
+				[["speech", 4], ["silence", 3]],
+				{ trigger, parts: [["speech", 6], ["silence", 3]] },
+			);
 			const whisper = writeProbeWhisper(
 				t,
 				"fake-whisper-two",
@@ -2423,6 +2449,8 @@ describe("sentence-level full-context STT commits", () => {
 			try {
 				await h.start();
 				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix first sentence.", "first paused sentence committed");
+				writeFileSync(trigger, "go");
 				await waitFor(
 					() => h.editorText() === "prefix first sentence. second sentence.",
 					"two separately committed sentences",
@@ -2761,6 +2789,310 @@ fi
 				} catch {}
 			}
 			await new Promise<void>((r) => server.close(() => r()));
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("pause-ready tick skips fast partial", async () => {
+		const t = makeTempScripts();
+		const ticks = stubIntervals();
+		try {
+			const logPath = join(t.dir, "skip-fast.log");
+			const ready = join(t.dir, "skip-fast.ready");
+			const capture = writePatternCapture(
+				t,
+				"fake-parec-skip-fast",
+				[["speech", 8], ["silence", 5]],
+				undefined,
+				{ before: ready },
+			);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-skip-fast",
+				logPath,
+				'print("Hello world." if not ctx else "wrong partial")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => existsSync(ready), "capture chunks queued");
+				await sleep(50);
+				ticks.tickPartial();
+				await waitFor(
+					() => h.editorText() === "prefix Hello world." && readProbeLog(logPath).length >= 1,
+					"sentence commit without fast partial",
+				);
+				const reqs = readProbeLog(logPath);
+				expect(reqs.filter((r) => r.ctx)).toEqual([]);
+				expect(reqs.filter((r) => !r.ctx).map((r) => r.chunks)).toEqual([8]);
+				expect(h.editorText()).toBe("prefix Hello world.");
+				expect(h.editorText()).not.toContain("wrong partial");
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			ticks.restore();
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("queued sentences batch into one full-context pass", async () => {
+		const t = makeTempScripts();
+		const ticks = stubIntervals();
+		try {
+			const logPath = join(t.dir, "batch.log");
+			const ready = join(t.dir, "batch.ready");
+			const capture = writePatternCapture(
+				t,
+				"fake-parec-batch",
+				[["speech", 4], ["silence", 4], ["speech", 6], ["silence", 4]],
+				undefined,
+				{ before: ready },
+			);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-batch",
+				logPath,
+				'print("first sentence. second sentence." if (not ctx and chunks == 14) else ("wrong full pass" if not ctx else "wrong partial"))',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => existsSync(ready), "capture chunks queued");
+				await sleep(50);
+				ticks.tickPartial();
+				await waitFor(
+					() => h.editorText() === "prefix first sentence. second sentence." && readProbeLog(logPath).length >= 1,
+					"batched queued sentence commit",
+				);
+				const reqs = readProbeLog(logPath);
+				expect(reqs.filter((r) => !r.ctx).map((r) => r.chunks)).toEqual([14]);
+				expect(reqs.filter((r) => r.ctx)).toEqual([]);
+				expect(h.editorText()).toBe("prefix first sentence. second sentence.");
+				expect(h.editorText().split("first sentence.").length - 1).toBe(1);
+				expect(h.editorText().split("second sentence.").length - 1).toBe(1);
+				const beforeStop = readProbeLog(logPath).length;
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(
+					() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"),
+					"result after batched commit stop",
+				);
+				expect(h.editorText()).toBe("prefix first sentence. second sentence.");
+				expect(h.editorText().split("first sentence.").length - 1).toBe(1);
+				expect(h.editorText().split("second sentence.").length - 1).toBe(1);
+				const later = readProbeLog(logPath).slice(beforeStop);
+				expect(later.some((r) => r.chunks === 18)).toBe(false);
+				expect(readProbeLog(logPath).some((r) => r.chunks === 18)).toBe(false);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			ticks.restore();
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("catch-up commits without a timer tick", async () => {
+		const t = makeTempScripts();
+		const ticks = stubIntervals();
+		try {
+			const logPath = join(t.dir, "catchup.log");
+			const trigger = join(t.dir, "catchup.trigger");
+			const ready = join(t.dir, "catchup.ready");
+			const capture = writePatternCapture(
+				t,
+				"fake-parec-catchup",
+				[["speech", 8], ["silence", 4]],
+				{ trigger, parts: [["speech", 6], ["silence", 4]] },
+				{ before: ready },
+			);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-catchup",
+				logPath,
+				`import time
+if not ctx and chunks == 8:
+    open(${JSON.stringify(trigger)}, "w").close()
+    time.sleep(0.3)
+    print("first sentence.")
+elif not ctx and chunks == 6:
+    print("second sentence.")
+else:
+    print("wrong partial" if ctx else "wrong full pass")`,
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => existsSync(ready), "capture chunks queued");
+				await sleep(50);
+				ticks.tickPartial();
+				await waitFor(
+					() => h.editorText() === "prefix first sentence. second sentence.",
+					"catch-up second sentence without another tick",
+					2000,
+				);
+				const reqs = readProbeLog(logPath);
+				expect(reqs.filter((r) => r.ctx)).toEqual([]);
+				expect(reqs.filter((r) => !r.ctx).map((r) => r.chunks)).toEqual([8, 6]);
+				expect(h.editorText()).toBe("prefix first sentence. second sentence.");
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			ticks.restore();
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("batched consume keeps final pass to uncommitted audio", async () => {
+		const t = makeTempScripts();
+		const ticks = stubIntervals();
+		try {
+			const logPath = join(t.dir, "batch-final.log");
+			const trigger = join(t.dir, "batch-final.trigger");
+			const readyBefore = join(t.dir, "batch-final.before.ready");
+			const readyAfter = join(t.dir, "batch-final.after.ready");
+			const capture = writePatternCapture(
+				t,
+				"fake-parec-batch-final",
+				[["speech", 4], ["silence", 4], ["speech", 6], ["silence", 4]],
+				{ trigger, parts: [["speech", 5]] },
+				{ before: readyBefore, after: readyAfter },
+			);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-batch-final",
+				logPath,
+				`if not ctx and chunks == 14:
+    print("first sentence. second sentence.")
+elif ctx and chunks == 5:
+    print("third live")
+elif not ctx and chunks == 5:
+    print("final third.")
+else:
+    print("wrong partial" if ctx else "wrong full pass")`,
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => existsSync(readyBefore), "capture chunks queued");
+				await sleep(50);
+				ticks.tickPartial();
+				await waitFor(
+					() => h.editorText() === "prefix first sentence. second sentence.",
+					"batched queued pair",
+				);
+				const afterBatch = readProbeLog(logPath);
+				expect(afterBatch.filter((r) => !r.ctx).map((r) => r.chunks)).toEqual([14]);
+				expect(afterBatch.filter((r) => r.ctx)).toEqual([]);
+				writeFileSync(trigger, "go");
+				await waitFor(() => existsSync(readyAfter), "triggered chunks emitted");
+				await sleep(100);
+				ticks.tickPartial();
+				await waitFor(
+					() =>
+						h.editorText().includes("third live") &&
+						readProbeLog(logPath).some((r) => r.ctx && r.chunks === 5),
+					"idle partial on 5 uncommitted chunks",
+				);
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(
+					() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"),
+					"final result",
+				);
+				expect(h.editorText()).toBe("prefix first sentence. second sentence. final third.");
+				for (const sentence of ["first sentence.", "second sentence.", "final third."]) {
+					expect(h.editorText().split(sentence).length - 1).toBe(1);
+				}
+				const reqs = readProbeLog(logPath);
+				expect(reqs.some((r) => r.chunks === 18)).toBe(false);
+				expect(reqs.filter((r) => r.ctx).map((r) => r.chunks)).toEqual([5]);
+				expect(reqs.filter((r) => !r.ctx).map((r) => r.chunks)).toEqual([14, 5]);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			ticks.restore();
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("catch-up partials uncommitted audio without another tick", async () => {
+		const t = makeTempScripts();
+		const ticks = stubIntervals();
+		try {
+			const logPath = join(t.dir, "catchup-partial.log");
+			const trigger = join(t.dir, "catchup-partial.trigger");
+			const ready = join(t.dir, "catchup-partial.ready");
+			const capture = writePatternCapture(
+				t,
+				"fake-parec-catchup-partial",
+				[["speech", 8], ["silence", 4]],
+				{ trigger, parts: [["speech", 5]] },
+				{ before: ready },
+			);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-catchup-partial",
+				logPath,
+				`import time
+if not ctx and chunks == 8:
+    open(${JSON.stringify(trigger)}, "w").close()
+    time.sleep(0.3)
+    print("first sentence.")
+elif ctx and chunks == 5:
+    print("live tail")
+else:
+    print("wrong partial" if ctx else "wrong full pass")`,
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => existsSync(ready), "capture chunks queued");
+				await sleep(50);
+				ticks.tickPartial();
+				await waitFor(
+					() => h.editorText() === "prefix first sentence. live tail",
+					"catch-up partial without another tick",
+					2000,
+				);
+				expect(h.editorText()).toBe("prefix first sentence. live tail");
+				expect(h.editorText().split("first sentence.").length - 1).toBe(1);
+				expect(h.editorText().split("live tail").length - 1).toBe(1);
+				expect(readProbeLog(logPath)).toEqual([
+					{ ctx: false, chunks: 8 },
+					{ ctx: true, chunks: 5 },
+				]);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			ticks.restore();
 			t.cleanup();
 		}
 	}, 15000);

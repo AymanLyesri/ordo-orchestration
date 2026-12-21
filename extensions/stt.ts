@@ -14,8 +14,9 @@
 //   ORDO_STT_SERVER_SOCKET  test seam: POST to this unix socket, skip spawn
 // Partial passes re-transcribe the whole uncommitted phrase and replace live text: short phrases use
 // audio_ctx=512 (measured ~0.7-0.9 s refresh); pending audio beyond ~10.2 s and full-context
-// sentence commits after a silence pause use full context (~2.0-2.5 s per pass). The final pass on
-// stop keeps full context.
+// sentence commits after a silence pause use full context (~2.0-2.5 s per pass). A pause-ready tick
+// skips the fast partial and commits queued sentences in one full pass, catching up back-to-back on
+// audio that arrived during the pass. The final pass on stop keeps full context.
 // Install reference:
 //   git clone --depth 1 https://github.com/ggml-org/whisper.cpp ~/.local/share/ordo-stt/src/whisper.cpp
 //   cmake -S ~/.local/share/ordo-stt/src/whisper.cpp -B ~/.local/share/ordo-stt/src/whisper.cpp/build -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF
@@ -34,7 +35,8 @@ export const PARTIAL_TICK_MS = 250;
 export const PARTIAL_MIN_AUDIO_MS = 400;
 // Measured warm whisper-server on 1-5 s of 16 kHz PCM: ~2.0-2.5 s with full audio_ctx, ~0.6-0.8 s
 // with per-request audio_ctx=512. Single in-flight passes refresh live text ~0.7-0.9 s for short fast
-// partials; long-pending full-context partials and sentence commits refresh ~2.0-2.5 s per pass.
+// partials; long-pending full-context partials and batched sentence commits refresh ~2.0-2.5 s per
+// pass. Pause-ready ticks skip the fast pass; a finished commit catches up immediately.
 export const PARTIAL_AUDIO_CTX = 512;
 export const PARTIAL_TIMEOUT_MS = 2500;
 // Dedicated budget for full-context partial passes (measured warm passes ~2.0-2.5 s).
@@ -118,6 +120,8 @@ function findSentenceCut(
 	// Keep non-zero quiet onset before the first loud chunk in the sentence span (lead all-zero runs excluded).
 	let spanStart = firstSpeech;
 	while (spanStart > 0 && pending[spanStart - 1].rms > 0) spanStart--;
+	// Last ready pause batches all queued sentences into one span; trailing all-zero pause is consumed only.
+	let cut: { spanStart: number; spanEnd: number; consumeEnd: number } | null = null;
 	for (let i = firstSpeech; i < available; ) {
 		if (pending[i].rms > SENTENCE_SILENCE_MAX_RMS) {
 			i++;
@@ -134,11 +138,11 @@ function findSentenceCut(
 					break;
 				}
 			}
-			return { spanStart, spanEnd, consumeEnd: runEnd };
+			cut = { spanStart, spanEnd, consumeEnd: runEnd };
 		}
 		i = runEnd;
 	}
-	return null;
+	return cut;
 }
 
 export function pcmRms(buf: Buffer): number {
@@ -1004,41 +1008,54 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 	};
 
 	const runPartialTick = async () => {
-		if (mode !== "recording" || passInFlight) return;
-		if (serverStarting && Date.now() - serverStartAt < SERVER_START_PARTIAL_GRACE_MS) return;
-		if (pending.length * 100 < PARTIAL_MIN_AUDIO_MS) return;
-		if (pending.length === lastAttemptedChunks) return;
-		const chunks = pending.length;
-		const audioCtx = chunks > PARTIAL_WINDOW_CHUNKS ? undefined : PARTIAL_AUDIO_CTX;
-		const timeoutMs = audioCtx === undefined ? FULL_PARTIAL_TIMEOUT_MS : PARTIAL_TIMEOUT_MS;
-		const pcm = Buffer.concat(pending.map((c) => c.pcm));
-		lastAttemptedChunks = chunks;
-		try {
-			const text = await transcribePass(pcm, timeoutMs, audioCtx);
-			if (disposed || mode !== "recording") return;
+		for (;;) {
+			if (mode !== "recording" || passInFlight) return;
+			if (serverStarting && Date.now() - serverStartAt < SERVER_START_PARTIAL_GRACE_MS) return;
+			if (pending.length * 100 < PARTIAL_MIN_AUDIO_MS) return;
+			const chunks = pending.length;
 			const cut = findSentenceCut(pending, chunks);
-			if (!cut) {
+			if (cut) {
+				const spanPcm = Buffer.concat(pending.slice(cut.spanStart, cut.spanEnd).map((c) => c.pcm));
+				let sentence: string;
+				try {
+					sentence = await transcribePass(spanPcm, FINAL_TIMEOUT_MS);
+				} catch {
+					// Sentence pass failures are swallowed: the final Esc pass stays authoritative.
+					// Retry on the next tick so a failing server reaches SERVER_MAX_FAILURES.
+					lastAttemptedChunks = 0;
+					return;
+				}
+				if (disposed || mode !== "recording") return;
+				reanchorEditor();
+				committedText = appendTranscript(committedText, sentence);
+				liveText = "";
+				pending = pending.slice(cut.consumeEnd);
+				consumedChunks += cut.consumeEnd;
+				lastAttemptedChunks = 0;
+				flushEditor();
+				syncUI();
+				// Catch up immediately on audio captured during the pass; short/empty pending exits above.
+				continue;
+			}
+			if (chunks === lastAttemptedChunks) return;
+			const audioCtx = chunks > PARTIAL_WINDOW_CHUNKS ? undefined : PARTIAL_AUDIO_CTX;
+			const timeoutMs = audioCtx === undefined ? FULL_PARTIAL_TIMEOUT_MS : PARTIAL_TIMEOUT_MS;
+			const pcm = Buffer.concat(pending.map((c) => c.pcm));
+			lastAttemptedChunks = chunks;
+			try {
+				const text = await transcribePass(pcm, timeoutMs, audioCtx);
+				if (disposed || mode !== "recording") return;
 				reanchorEditor();
 				liveText = text;
 				flushEditor();
 				syncUI();
 				return;
+			} catch {
+				// Partial pass failures are swallowed: the final Esc pass stays authoritative.
+				// Retry a failed partial on the next tick so a failing server reaches SERVER_MAX_FAILURES.
+				lastAttemptedChunks = 0;
+				return;
 			}
-			const spanPcm = Buffer.concat(pending.slice(cut.spanStart, cut.spanEnd).map((c) => c.pcm));
-			const sentence = await transcribePass(spanPcm, FINAL_TIMEOUT_MS);
-			if (disposed || mode !== "recording") return;
-			reanchorEditor();
-			committedText = appendTranscript(committedText, sentence);
-			liveText = "";
-			pending = pending.slice(cut.consumeEnd);
-			consumedChunks += cut.consumeEnd;
-			lastAttemptedChunks = 0;
-			flushEditor();
-			syncUI();
-		} catch {
-			// Partial pass failures are swallowed: the final Esc pass stays authoritative.
-			// Retry a failed partial on the next tick so a failing server reaches SERVER_MAX_FAILURES.
-			lastAttemptedChunks = 0;
 		}
 	};
 
