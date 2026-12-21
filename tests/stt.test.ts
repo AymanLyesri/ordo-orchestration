@@ -9,9 +9,6 @@ import sttExtension, {
 	BAR_ATTACK,
 	BAR_COUNT,
 	BAR_DECAY,
-	chooseCommitCut,
-	COMMIT_CHUNKS,
-	COMMIT_TAIL_CHUNKS,
 	FINAL_TIMEOUT_MS,
 	isCtrlSpaceKey,
 	makeWav,
@@ -212,38 +209,6 @@ while True:
     time.sleep(0.1)
 `,
 	);
-	const captureBurst = write(
-		"fake-parec-burst",
-		`#!/usr/bin/env python3
-import struct, sys, time, signal
-signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
-sys.stdout.buffer.write(struct.pack("<1600h", *([2000] * 1600)) * ${COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS})
-sys.stdout.buffer.flush()
-while True:
-    time.sleep(0.1)
-`,
-	);
-	const regrowTrigger = join(dir, "regrow.trigger");
-	const captureRegrow = write(
-		"fake-parec-regrow",
-		`#!/usr/bin/env python3
-import os, struct, sys, time, signal
-TRIGGER = ${JSON.stringify(regrowTrigger)}
-signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
-chunk = struct.pack("<1600h", *([2000] * 1600))
-out = sys.stdout.buffer
-for _ in range(${COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS}):
-    out.write(chunk)
-    out.flush()
-while not os.path.exists(TRIGGER):
-    time.sleep(0.05)
-for _ in range(${COMMIT_CHUNKS}):
-    out.write(chunk)
-    out.flush()
-while True:
-    time.sleep(0.1)
-`,
-	);
 	const whisperMarker = write(
 		"fake-whisper-marker",
 		`#!/bin/sh
@@ -252,13 +217,6 @@ if [ -f ${JSON.stringify(marker)} ]; then
 else
   echo "rough words"
 fi
-`,
-	);
-	const whisperChunks = write(
-		"fake-whisper-chunks",
-		`#!/bin/sh
-bytes=$(wc -c < "$4")
-echo "w$(( (bytes - 44) / 3200 ))"
 `,
 	);
 	const whisperSized = write(
@@ -304,11 +262,7 @@ fi
 		whisperSlow,
 		whisperDelayed,
 		captureStream,
-		captureBurst,
-		captureRegrow,
-		regrowTrigger,
 		whisperMarker,
-		whisperChunks,
 		whisperSized,
 		whisperMarkerDelayed,
 		whisperFailOnMarker,
@@ -1774,7 +1728,7 @@ echo "ok"
 			expect(hB.editorText()).toBe("prefix rough words");
 			expect(hB.input("\x00")).toEqual({ consume: true });
 			await waitFor(() => (hB.renderWidget()[0] ?? "").startsWith("✓ inserted"), "result after max failures", 4000);
-			expect(hB.editorText()).toBe("prefix rough words clean final words");
+			expect(hB.editorText()).toBe("prefix clean final words");
 			rmSync(failB, { force: true });
 			rmSync(join(t.dir, "stream.marker"), { force: true });
 			hB.ctx.ui.setEditorText("prefix");
@@ -1802,49 +1756,6 @@ echo "ok"
 			t.cleanup();
 		}
 	}, 25000);
-
-	test("long pending commits at the quietest chunk and leaves a smaller remainder", async () => {
-		const t = makeTempScripts();
-		let clock = 1000;
-		const h = makeHarness({
-			env: {
-				PATH: "",
-				ORDO_STT_CAPTURE_BIN: t.captureBurst,
-				ORDO_STT_BIN: t.whisperChunks,
-				ORDO_STT_MODEL: t.model,
-			},
-			now: () => clock,
-			text: "prefix",
-		});
-		try {
-			await h.start();
-			expect(h.input("\x00")).toEqual({ consume: true });
-			await waitFor(
-				() => h.editorText() === `prefix w${COMMIT_CHUNKS} w${COMMIT_TAIL_CHUNKS}`,
-				"commit then remainder",
-			);
-			expect(chooseCommitCut(Array(COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS).fill(0.5))).toBe(COMMIT_CHUNKS);
-			expect(chooseCommitCut(Array(COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS - 1).fill(0.5))).toBeNull();
-		} finally {
-			h.shutdown();
-			t.cleanup();
-		}
-	});
-
-	test("chooseCommitCut picks the quietest 100ms boundary in the commit window", () => {
-		const n = COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS;
-		const a = COMMIT_CHUNKS + 1;
-		const b = COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS - 1;
-		const rms = Array(n).fill(0.5);
-		rms[a] = 0.01;
-		rms[b] = 0;
-		expect(chooseCommitCut(rms)).toBe(b);
-		const tie = Array(n).fill(0.5);
-		tie[a] = 0.1;
-		tie[b] = 0.1;
-		expect(chooseCommitCut(tie)).toBe(a);
-		expect(chooseCommitCut(Array(n - 1).fill(0.5))).toBeNull();
-	});
 
 	test("final pass failure after a partial retains live text and preserves typed suffix", async () => {
 		const t = makeTempScripts();
@@ -2128,37 +2039,6 @@ echo "ok"
 		}
 	});
 
-	test("commit reset retries a remainder regrown to the attempted commit length", async () => {
-		const t = makeTempScripts();
-		let clock = 1000;
-		const h = makeHarness({
-			env: {
-				PATH: "",
-				ORDO_STT_CAPTURE_BIN: t.captureRegrow,
-				ORDO_STT_BIN: t.whisperChunks,
-				ORDO_STT_MODEL: t.model,
-			},
-			now: () => clock,
-			text: "prefix",
-		});
-		try {
-			await h.start();
-			expect(h.input("\x00")).toEqual({ consume: true });
-			await waitFor(
-				() => h.editorText() === `prefix w${COMMIT_CHUNKS} w${COMMIT_TAIL_CHUNKS}`,
-				"first commit and stable remainder",
-			);
-			writeFileSync(t.regrowTrigger, "go");
-			await waitFor(
-				() => h.editorText() === `prefix w${COMMIT_CHUNKS} w${COMMIT_CHUNKS} w${COMMIT_TAIL_CHUNKS}`,
-				"regrown commit then remainder",
-			);
-		} finally {
-			h.shutdown();
-			t.cleanup();
-		}
-	});
-
 	test("combined base edit and suffix edit between ticks keeps both with one transcript copy", async () => {
 		const t = makeTempScripts();
 		let clock = 1000;
@@ -2270,4 +2150,618 @@ echo "ok"
 			t.cleanup();
 		}
 	});
+});
+
+function writeProbeWhisper(
+	t: ReturnType<typeof makeTempScripts>,
+	name: string,
+	logPath: string,
+	decide: string,
+) {
+	return t.write(
+		name,
+		`#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+ctx = "-ac" in args
+wav = args[args.index("-f") + 1]
+chunks = (os.path.getsize(wav) - 44) // 3200
+with open(${JSON.stringify(logPath)}, "a") as f:
+    f.write(json.dumps({"ctx": ctx, "chunks": chunks}) + "\\n")
+${decide}
+`,
+	);
+}
+
+function writePatternCapture(
+	t: ReturnType<typeof makeTempScripts>,
+	name: string,
+	before: Array<["speech" | "quiet" | "silence", number]>,
+	after?: { trigger: string; parts: Array<["speech" | "quiet" | "silence", number]> },
+) {
+	const lines = [
+		"#!/usr/bin/env python3",
+		"import os, struct, sys, time, signal",
+		"signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))",
+		'speech = struct.pack("<1600h", *([2000] * 1600))',
+		'quiet = struct.pack("<1600h", *([400] * 1600))',
+		'silence = b"\\x00" * 3200',
+		"out = sys.stdout.buffer",
+		"def emit(kind, n):",
+		"    for _ in range(n):",
+		"        out.write(speech if kind == 'speech' else quiet if kind == 'quiet' else silence)",
+		"        out.flush()",
+	];
+	for (const [kind, n] of before) lines.push(`emit(${JSON.stringify(kind)}, ${n})`);
+	if (after) {
+		lines.push(`TRIGGER = ${JSON.stringify(after.trigger)}`);
+		lines.push("while not os.path.exists(TRIGGER): time.sleep(0.05)");
+		for (const [kind, n] of after.parts) lines.push(`emit(${JSON.stringify(kind)}, ${n})`);
+	}
+	lines.push("while True: time.sleep(0.1)");
+	return t.write(name, lines.join("\n") + "\n");
+}
+
+const readProbeLog = (logPath: string): Array<{ ctx: boolean; chunks: number }> =>
+	existsSync(logPath)
+		? readFileSync(logPath, "utf8")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => JSON.parse(line))
+		: [];
+
+describe("sentence-level full-context STT commits", () => {
+	test("partial re-transcribes whole phrase and replaces earlier live words", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "phrase.log");
+			const capture = writePatternCapture(t, "fake-parec-phrase", [["speech", 35]]);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-phrase",
+				logPath,
+				'print("wrong early" if chunks <= 25 else "corrected phrase")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix corrected phrase", "whole phrase corrected");
+				expect(h.editorText()).toBe("prefix corrected phrase");
+				expect(h.editorText()).not.toContain("wrong early");
+				const reqs = readProbeLog(logPath);
+				expect(reqs.some((r) => r.ctx && r.chunks === 35)).toBe(true);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("sentence pause commits with full-context pass and locks corrected sentence", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "pause.log");
+			const trigger = join(t.dir, "pause.trigger");
+			const capture = writePatternCapture(t, "fake-parec-pause", [["speech", 8], ["silence", 5]], {
+				trigger,
+				parts: [["speech", 4]],
+			});
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-pause",
+				logPath,
+				'print("hello world." if not ctx else "hello wrld")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => {
+					const reqs = readProbeLog(logPath);
+					return reqs.some((r) => !r.ctx && r.chunks === 8) && h.editorText() === "prefix hello world.";
+				}, "full-context 8-chunk sentence commit");
+				expect(h.editorText()).toBe("prefix hello world.");
+				expect(h.editorText()).not.toContain("wrld");
+				expect(h.editorText().split("hello world.").length - 1).toBe(1);
+				const before = readProbeLog(logPath);
+				expect(before.some((r) => !r.ctx && r.chunks !== 8)).toBe(false);
+				const beforeCount = before.length;
+				writeFileSync(trigger, "go");
+				await waitFor(() => {
+					const reqs = readProbeLog(logPath);
+					return reqs.slice(beforeCount).some((r) => r.ctx && r.chunks === 4);
+				}, "fast partial covers only new chunks");
+				await waitFor(() => h.editorText() === "prefix hello world. hello wrld", "new phrase live text");
+				const fresh = readProbeLog(logPath).slice(beforeCount);
+				expect(fresh.length).toBeGreaterThanOrEqual(1);
+				for (const r of fresh) {
+					expect(r.ctx).toBe(true);
+					expect(r.chunks).toBe(4);
+				}
+				expect(h.editorText().split("hello world.").length - 1).toBe(1);
+				expect(h.editorText().split("hello wrld").length - 1).toBe(1);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("terminal punctuation commits sentence with full-context pass", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "punct.log");
+			const capture = writePatternCapture(t, "fake-parec-punct", [["speech", 8], ["silence", 3]]);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-punct",
+				logPath,
+				'print("Hello there." if not ctx else "hello there!")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix Hello there.", "punctuated sentence committed");
+				expect(h.editorText()).toBe("prefix Hello there.");
+				const reqs = readProbeLog(logPath);
+				expect(reqs.some((r) => !r.ctx && r.chunks === 8)).toBe(true);
+				expect(reqs.some((r) => r.ctx)).toBe(true);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("long pending without pause uses full context for partial passes", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "long.log");
+			const capture = writePatternCapture(t, "fake-parec-long", [["speech", 110]]);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-long",
+				logPath,
+				'print("long sentence words" if not ctx else "truncated")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix long sentence words", "long phrase full-context partial");
+				expect(h.editorText()).toBe("prefix long sentence words");
+				const reqs = readProbeLog(logPath);
+				expect(reqs.some((r) => !r.ctx && r.chunks >= 110)).toBe(true);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("final pass covers all uncommitted audio with full context", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "final.log");
+			const capture = writePatternCapture(t, "fake-parec-final", [["speech", 30]]);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-final",
+				logPath,
+				'print("final clean phrase" if not ctx else "unfinished phrase")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix unfinished phrase", "live partial before stop");
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "final result");
+				expect(h.editorText()).toBe("prefix final clean phrase");
+				expect(h.editorText()).not.toContain("unfinished");
+				const reqs = readProbeLog(logPath);
+				expect(reqs.length).toBeGreaterThanOrEqual(2);
+				const last = reqs[reqs.length - 1];
+				expect(last.ctx).toBe(false);
+				expect(last.chunks).toBe(30);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("two sentences separated by pauses commit one at a time", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "two.log");
+			const capture = writePatternCapture(t, "fake-parec-two", [
+				["speech", 4],
+				["silence", 3],
+				["speech", 6],
+				["silence", 3],
+			]);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-two",
+				logPath,
+				'print(("first sentence." if chunks == 4 else "second sentence.") if not ctx else "fast phrase")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(
+					() => h.editorText() === "prefix first sentence. second sentence.",
+					"two separately committed sentences",
+				);
+				expect(h.editorText()).toBe("prefix first sentence. second sentence.");
+				expect(h.editorText()).not.toContain("fast phrase");
+				expect(h.editorText().split("first sentence.").length - 1).toBe(1);
+				expect(h.editorText().split("second sentence.").length - 1).toBe(1);
+				const full = readProbeLog(logPath).filter((r) => !r.ctx);
+				expect(full.map((r) => r.chunks)).toEqual([4, 6]);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("short silence below sentence pause stays in one live phrase", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "short-pause.log");
+			const capture = writePatternCapture(t, "fake-parec-short", [
+				["speech", 4],
+				["silence", 2],
+				["speech", 4],
+			]);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-short",
+				logPath,
+				'print("committed too early" if not ctx else "still one phrase")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix still one phrase", "short pause stays live");
+				await sleep(300);
+				expect(readProbeLog(logPath).some((r) => !r.ctx)).toBe(false);
+				expect(h.editorText()).toBe("prefix still one phrase");
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("terminal punctuation without a pause does not commit mid-phrase", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "punct-nopause.log");
+			const capture = writePatternCapture(t, "fake-parec-punct-nopause", [["speech", 8]]);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-punct-nopause",
+				logPath,
+				'print("Hello there." if not ctx else "hello there.")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix hello there.", "live punctuation partial without commit");
+				expect(h.editorText()).toBe("prefix hello there.");
+				expect(readProbeLog(logPath).some((r) => !r.ctx)).toBe(false);
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(
+					() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"),
+					"final result after punctuation-only speech",
+				);
+				expect(h.editorText()).toBe("prefix Hello there.");
+				const reqs = readProbeLog(logPath);
+				expect(reqs.some((r) => r.ctx && r.chunks === 8)).toBe(true);
+				const last = reqs[reqs.length - 1];
+				expect(last.ctx).toBe(false);
+				expect(last.chunks).toBe(8);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("sentence commit then continue and stop keeps committed text and final covers remainder", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "commit-continue.log");
+			const trigger = join(t.dir, "commit-continue.trigger");
+			const capture = writePatternCapture(t, "fake-parec-commit-continue", [["speech", 4], ["silence", 3]], {
+				trigger,
+				parts: [["speech", 6]],
+			});
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-commit-continue",
+				logPath,
+				'print(("hello world." if chunks == 4 else "final tail") if not ctx else "hello wrld")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix hello world.", "pause sentence commit");
+				const afterCommit = readProbeLog(logPath).length;
+				writeFileSync(trigger, "go");
+				await waitFor(() => h.editorText() === "prefix hello world. hello wrld", "live text after continue");
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => (h.renderWidget()[0] ?? "").startsWith("✓ inserted"), "final result");
+				expect(h.editorText()).toBe("prefix hello world. final tail");
+				expect(h.editorText().split("hello world.").length - 1).toBe(1);
+				expect(h.editorText()).not.toContain("hello wrld");
+				const reqs = readProbeLog(logPath);
+				const fresh = reqs.slice(afterCommit);
+				expect(fresh.length).toBeGreaterThanOrEqual(2);
+				for (const r of fresh) expect(r.chunks).toBe(6);
+				const last = reqs[reqs.length - 1];
+				expect(last.ctx).toBe(false);
+				expect(last.chunks).toBe(6);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("long pending full-context partial uses full-context timeout", async () => {
+		const t = makeTempScripts();
+		const sock = join(t.dir, "long-full.sock");
+		const bodies: string[] = [];
+		const sockets = new Set<any>();
+		const server = createServer((req, res) => {
+			sockets.add(req.socket);
+			req.socket.on("close", () => sockets.delete(req.socket));
+			const chunks: Buffer[] = [];
+			req.on("data", (c: Buffer) => chunks.push(c));
+			req.on("end", () => {
+				bodies.push(Buffer.concat(chunks).toString("latin1"));
+				setTimeout(() => {
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ text: "long full context phrase\n" }));
+				}, 2600);
+			});
+		});
+		await new Promise<void>((r) => server.listen(sock, r));
+		const cliLog = join(t.dir, "fallback-cli.log");
+		const fallbackCli = t.write(
+			"fake-whisper-fallback-log",
+			`#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(cliLog)}\necho "cli fallback"\n`,
+		);
+		const capture = writePatternCapture(t, "fake-parec-long-full", [["speech", 110]]);
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: capture,
+				ORDO_STT_BIN: fallbackCli,
+				ORDO_STT_MODEL: t.model,
+				ORDO_STT_SERVER_SOCKET: sock,
+			},
+			now: () => 1000,
+			text: "prefix",
+		});
+		try {
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(
+				() => h.editorText() === "prefix long full context phrase",
+				"full-context partial past PARTIAL_TIMEOUT_MS",
+				6000,
+			);
+			expect(bodies.length).toBeGreaterThanOrEqual(1);
+			expect(bodies[0]).not.toContain('name="audio_ctx"');
+			expect(existsSync(cliLog)).toBe(false);
+			expect(h.editorText()).toBe("prefix long full context phrase");
+		} finally {
+			h.shutdown();
+			for (const s of sockets) {
+				try {
+					s.destroy();
+				} catch {}
+			}
+			await new Promise<void>((r) => server.close(() => r()));
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("quiet audio inside a detected pause stays in the sentence span", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "quiet-pause.log");
+			const capture = writePatternCapture(t, "fake-parec-quiet", [["speech", 4], ["quiet", 3]]);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-quiet",
+				logPath,
+				'print(("quiet kept." if chunks == 7 else "wrong span") if not ctx else "quiet words")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix quiet kept.", "quiet pause audio kept in full pass");
+				expect(h.editorText()).toBe("prefix quiet kept.");
+				const full = readProbeLog(logPath).filter((r) => !r.ctx);
+				expect(full.map((r) => r.chunks)).toEqual([7]);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("quiet onset before speech stays in sentence span", async () => {
+		const t = makeTempScripts();
+		try {
+			const logPath = join(t.dir, "quiet-onset.log");
+			const capture = writePatternCapture(t, "fake-parec-quiet-onset", [["quiet", 3], ["speech", 4], ["silence", 3]]);
+			const whisper = writeProbeWhisper(
+				t,
+				"fake-whisper-quiet-onset",
+				logPath,
+				'print(("quiet onset kept." if chunks == 7 else "dropped onset") if not ctx else "quiet onset words")',
+			);
+			const h = makeHarness({
+				env: { PATH: "", ORDO_STT_CAPTURE_BIN: capture, ORDO_STT_BIN: whisper, ORDO_STT_MODEL: t.model },
+				now: () => 1000,
+				text: "prefix",
+			});
+			try {
+				await h.start();
+				expect(h.input("\x00")).toEqual({ consume: true });
+				await waitFor(() => h.editorText() === "prefix quiet onset kept.", "quiet onset kept in sentence span");
+				expect(h.editorText()).toBe("prefix quiet onset kept.");
+				const full = readProbeLog(logPath).filter((r) => !r.ctx);
+				expect(full.map((r) => r.chunks)).toEqual([7]);
+			} finally {
+				h.shutdown();
+			}
+		} finally {
+			t.cleanup();
+		}
+	}, 15000);
+
+	test("failed full-context partial retries and falls back to cli", async () => {
+		const t = makeTempScripts();
+		const sock = join(t.dir, "retry-full.sock");
+		const bodies: Buffer[] = [];
+		const sockets = new Set<any>();
+		const server = createServer((req, res) => {
+			sockets.add(req.socket);
+			req.socket.on("close", () => sockets.delete(req.socket));
+			const parts: Buffer[] = [];
+			req.on("data", (c: Buffer) => parts.push(c));
+			req.on("end", () => {
+				bodies.push(Buffer.concat(parts));
+				res.writeHead(500);
+				res.end("boom");
+			});
+		});
+		await new Promise<void>((r) => server.listen(sock, r));
+		const trigger = join(t.dir, "retry.trigger");
+		const cliCount = join(t.dir, "cli-count");
+		const fallbackCli = t.write(
+			"fake-whisper-fallback-failfirst",
+			`#!/bin/sh
+if [ ! -f ${JSON.stringify(cliCount)} ]; then
+  : > ${JSON.stringify(cliCount)}
+  echo "cli failed" >&2
+  exit 3
+fi
+bytes=$(wc -c < "$4")
+chunks=$(( (bytes - 44) / 3200 ))
+if [ "$chunks" -le 110 ]; then
+  echo "cli fallback words"
+else
+  echo "second cli phrase"
+fi
+`,
+		);
+		const capture = writePatternCapture(t, "fake-parec-retry", [["speech", 110]], {
+			trigger,
+			parts: [["speech", 4]],
+		});
+		const h = makeHarness({
+			env: {
+				PATH: "",
+				ORDO_STT_CAPTURE_BIN: capture,
+				ORDO_STT_BIN: fallbackCli,
+				ORDO_STT_MODEL: t.model,
+				ORDO_STT_SERVER_SOCKET: sock,
+			},
+			now: () => 1000,
+			text: "prefix",
+		});
+		const wavChunks = (body: Buffer) => {
+			const riff = body.indexOf(Buffer.from("RIFF"));
+			return body.readUInt32LE(riff + 40) / 3200;
+		};
+		try {
+			await h.start();
+			expect(h.input("\x00")).toEqual({ consume: true });
+			await waitFor(() => h.editorText() === "prefix cli fallback words", "cli fallback text", 5000);
+			expect(bodies.length).toBeGreaterThanOrEqual(2);
+			for (const body of bodies) expect(wavChunks(body)).toBe(110);
+			expect(h.editorText().split("cli fallback words").length - 1).toBe(1);
+			writeFileSync(trigger, "go");
+			await waitFor(() => h.editorText() === "prefix second cli phrase", "new partial after server disabled");
+			expect(bodies.length).toBe(2);
+			expect(h.editorText()).not.toContain("cli fallback words");
+			expect(h.editorText().split("second cli phrase").length - 1).toBe(1);
+		} finally {
+			h.shutdown();
+			for (const s of sockets) {
+				try {
+					s.destroy();
+				} catch {}
+			}
+			await new Promise<void>((r) => server.close(() => r()));
+			t.cleanup();
+		}
+	}, 15000);
 });
