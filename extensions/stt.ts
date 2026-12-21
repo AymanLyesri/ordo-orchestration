@@ -12,8 +12,10 @@
 //   ORDO_STT_CAPTURE_BIN  parec (looked up on PATH)
 //   ORDO_STT_SERVER_BIN   ~/.local/share/ordo-stt/bin/whisper-server
 //   ORDO_STT_SERVER_SOCKET  test seam: POST to this unix socket, skip spawn
-// Partial passes cap audio_ctx (512 encoder positions ~10.2 s, covers the 2.6 s commit window) per request;
-// final passes keep full context. Both use ggml-base.en.bin (no tiny model needed).
+// Partial passes re-transcribe the whole uncommitted phrase and replace live text: short phrases use
+// audio_ctx=512 (measured ~0.7-0.9 s refresh); pending audio beyond ~10.2 s and full-context
+// sentence commits after a silence pause use full context (~2.0-2.5 s per pass). The final pass on
+// stop keeps full context.
 // Install reference:
 //   git clone --depth 1 https://github.com/ggml-org/whisper.cpp ~/.local/share/ordo-stt/src/whisper.cpp
 //   cmake -S ~/.local/share/ordo-stt/src/whisper.cpp -B ~/.local/share/ordo-stt/src/whisper.cpp/build -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF
@@ -31,12 +33,17 @@ import { join } from "node:path";
 export const PARTIAL_TICK_MS = 250;
 export const PARTIAL_MIN_AUDIO_MS = 400;
 // Measured warm whisper-server on 1-5 s of 16 kHz PCM: ~2.0-2.5 s with full audio_ctx, ~0.6-0.8 s
-// with per-request audio_ctx=512; single in-flight passes keep live refresh ~0.7-0.9 s.
+// with per-request audio_ctx=512. Single in-flight passes refresh live text ~0.7-0.9 s for short fast
+// partials; long-pending full-context partials and sentence commits refresh ~2.0-2.5 s per pass.
 export const PARTIAL_AUDIO_CTX = 512;
 export const PARTIAL_TIMEOUT_MS = 2500;
-// 20 + 6 chunks = 2.6 s of audio per commit window.
-export const COMMIT_CHUNKS = 20;
-export const COMMIT_TAIL_CHUNKS = 6;
+// Dedicated budget for full-context partial passes (measured warm passes ~2.0-2.5 s).
+export const FULL_PARTIAL_TIMEOUT_MS = 8000;
+// audio_ctx=512 covers ~10.2 s (~102 chunks of 100 ms); longer pending phrases use full context.
+const PARTIAL_WINDOW_CHUNKS = Math.floor((PARTIAL_AUDIO_CTX * 20) / 100);
+const SENTENCE_SILENCE_MIN_CHUNKS = 3;
+// Pause = >=3 chunks at/below 0.02 RMS; any non-zero quiet audio in the run stays in the sentence span.
+const SENTENCE_SILENCE_MAX_RMS = 0.02;
 export const FINAL_TIMEOUT_MS = 15000;
 export const SERVER_START_TIMEOUT_MS = 8000;
 export const SERVER_START_PARTIAL_GRACE_MS = 1000;
@@ -94,14 +101,44 @@ export function smoothBarLevels(
 	return out;
 }
 
-export function chooseCommitCut(rms: number[]): number | null {
-	const end = COMMIT_CHUNKS + COMMIT_TAIL_CHUNKS;
-	if (rms.length < end) return null;
-	let best = COMMIT_CHUNKS;
-	for (let i = COMMIT_CHUNKS + 1; i < end; i++) {
-		if (rms[i] < rms[best]) best = i;
+type PendingChunk = { pcm: Buffer; rms: number };
+
+function findSentenceCut(
+	pending: PendingChunk[],
+	available: number,
+): { spanStart: number; spanEnd: number; consumeEnd: number } | null {
+	let firstSpeech = -1;
+	for (let i = 0; i < available; i++) {
+		if (pending[i].rms > SENTENCE_SILENCE_MAX_RMS) {
+			firstSpeech = i;
+			break;
+		}
 	}
-	return best;
+	if (firstSpeech < 0) return null;
+	// Keep non-zero quiet onset before the first loud chunk in the sentence span (lead all-zero runs excluded).
+	let spanStart = firstSpeech;
+	while (spanStart > 0 && pending[spanStart - 1].rms > 0) spanStart--;
+	for (let i = firstSpeech; i < available; ) {
+		if (pending[i].rms > SENTENCE_SILENCE_MAX_RMS) {
+			i++;
+			continue;
+		}
+		let runEnd = i;
+		while (runEnd < available && pending[runEnd].rms <= SENTENCE_SILENCE_MAX_RMS) runEnd++;
+		if (runEnd - i >= SENTENCE_SILENCE_MIN_CHUNKS) {
+			// Keep any non-zero (quiet) audio in the pause run inside the sentence span.
+			let spanEnd = i;
+			for (let j = runEnd - 1; j >= i; j--) {
+				if (pending[j].rms > 0) {
+					spanEnd = j + 1;
+					break;
+				}
+			}
+			return { spanStart, spanEnd, consumeEnd: runEnd };
+		}
+		i = runEnd;
+	}
+	return null;
 }
 
 export function pcmRms(buf: Buffer): number {
@@ -972,27 +1009,36 @@ export default function sttExtension(pi: any, deps: SttDeps = {}): void {
 		if (pending.length * 100 < PARTIAL_MIN_AUDIO_MS) return;
 		if (pending.length === lastAttemptedChunks) return;
 		const chunks = pending.length;
-		const cut = chooseCommitCut(pending.map((c) => c.rms));
-		const slice = cut === null ? pending : pending.slice(0, cut);
-		const pcm = Buffer.concat(slice.map((c) => c.pcm));
+		const audioCtx = chunks > PARTIAL_WINDOW_CHUNKS ? undefined : PARTIAL_AUDIO_CTX;
+		const timeoutMs = audioCtx === undefined ? FULL_PARTIAL_TIMEOUT_MS : PARTIAL_TIMEOUT_MS;
+		const pcm = Buffer.concat(pending.map((c) => c.pcm));
 		lastAttemptedChunks = chunks;
 		try {
-			const text = await transcribePass(pcm, PARTIAL_TIMEOUT_MS, PARTIAL_AUDIO_CTX);
+			const text = await transcribePass(pcm, timeoutMs, audioCtx);
+			if (disposed || mode !== "recording") return;
+			const cut = findSentenceCut(pending, chunks);
+			if (!cut) {
+				reanchorEditor();
+				liveText = text;
+				flushEditor();
+				syncUI();
+				return;
+			}
+			const spanPcm = Buffer.concat(pending.slice(cut.spanStart, cut.spanEnd).map((c) => c.pcm));
+			const sentence = await transcribePass(spanPcm, FINAL_TIMEOUT_MS);
 			if (disposed || mode !== "recording") return;
 			reanchorEditor();
-			if (cut !== null) {
-				committedText = appendTranscript(committedText, text);
-				liveText = "";
-				pending = pending.slice(cut);
-				consumedChunks += cut;
-				lastAttemptedChunks = 0;
-			} else {
-				liveText = text;
-			}
+			committedText = appendTranscript(committedText, sentence);
+			liveText = "";
+			pending = pending.slice(cut.consumeEnd);
+			consumedChunks += cut.consumeEnd;
+			lastAttemptedChunks = 0;
 			flushEditor();
 			syncUI();
 		} catch {
 			// Partial pass failures are swallowed: the final Esc pass stays authoritative.
+			// Retry a failed partial on the next tick so a failing server reaches SERVER_MAX_FAILURES.
+			lastAttemptedChunks = 0;
 		}
 	};
 
